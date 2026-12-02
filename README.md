@@ -47,4 +47,4 @@ The executable will be placed in the `dist/` directory.
 
 ## Pre-built Executable
 
-Pre-built executables are available on the [Releases page](https://github.com/JakubHekal/IntanRHXLiveFeed/releases). Download the latest version and run it directly -- no Python installation required.
+Pre-built executables are available on the [Releases page](https://github.com/JakubHekal/LEECH/releases). Download the latest version and run it directly -- no Python installation required.
