@@ -9,7 +9,7 @@ from .spike_plot import PRE_MS, POST_MS, extract_waveforms
 # ponytail: constants used externally by plot_settings.py, canvas.py
 PSD_BUFFER_SEC = 10
 SPIKE_BIN_SEC = 5
-WAVEFORM_BUFFER_SEC = 10
+WAVEFORM_SPIKE_COUNT = 30
 SPIKE_INCREMENTAL_MIN_SAMPLES = 200
 SPIKE_OVERLAP_SAMPLES = 400
 PSD_YLIM_MIN = -10.0

@@ -2,6 +2,8 @@ import os
 import time
 import unittest
 
+import numpy as np
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtCore import Qt
@@ -63,6 +65,23 @@ class StageLayoutTest(unittest.TestCase):
                 _SETTINGS.remove(key)
             else:
                 _SETTINGS.setValue(key, old)
+
+    def test_intan_raw_view_follows_past_buffer(self):
+        from leech.device.intan_rhx.tab import IntanDeviceTab
+
+        tab = IntanDeviceTab(sample_rate=1000.0, num_channels=1)
+        try:
+            n = 310000
+            t = np.arange(n, dtype=np.float64) / 1000.0
+            y = (np.sin(2 * np.pi * 5 * t) * 100.0).astype(np.float32).reshape(1, -1)
+            tab._ring.write(t, y)
+            tab._model.append_from_ring(tab._ring)
+            tab.sample_counter = n
+            tab.render()
+            self.assertGreater(tab.canvas.raw_plot.vb.viewRange()[0][1], 300.0)
+        finally:
+            tab.shutdown()
+            tab.deleteLater()
 
     def test_expander_release_max_height(self):
         e = FluentExpander("t", expanded=True)

@@ -90,6 +90,25 @@ class SpikeParityTest(unittest.TestCase):
         self.assertEqual(state.length, 24000)
         self.assertLessEqual(state.length, state.cap)
 
+    def test_waveform_uses_last_n_from_supplied_window(self):
+        fs = 20000.0
+        n = 40000
+        t = np.arange(n, dtype=np.float64) / fs
+        sig = np.zeros((1, n), dtype=np.float64)
+        for p in (36600, 37000, 39000):
+            sig[0, p:p + 5] = -500.0
+
+        res = _run_all_channels(
+            sig[:, -200:], t[-200:], fs, 0,
+            {0: [t[36600], t[37000], t[39000]]}, {}, False, True, {},
+            abs_start=n - 200, waveform_spike_count=2,
+            wf_t=t, wf_signal=sig[0],
+        )
+
+        self.assertIsNotNone(res.wf_mu)
+        self.assertIsNotNone(res.wf_traces)
+        self.assertEqual(res.wf_traces.shape[0], 2)
+
     def test_filter_state_resets_after_gap(self):
         fs = 20000.0
         n = 24000

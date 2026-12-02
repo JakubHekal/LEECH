@@ -2,7 +2,7 @@ import pyqtgraph as pg
 from PyQt5 import QtWidgets, QtCore
 
 from leech.device.intan_rhx.processing import (
-    PSD_BUFFER_SEC, SPIKE_BIN_SEC, WAVEFORM_BUFFER_SEC,
+    PSD_BUFFER_SEC, SPIKE_BIN_SEC, WAVEFORM_SPIKE_COUNT,
     PSD_YLIM_MIN, PSD_YLIM_MAX,
 )
 from .plot_constants import WAVEFORM_YLIM_ABS_UV
@@ -10,7 +10,7 @@ from .plot_constants import WAVEFORM_YLIM_ABS_UV
 
 class PgCanvas(QtWidgets.QWidget):
     def __init__(self, parent=None, psd_buffer_sec=PSD_BUFFER_SEC,
-                 waveform_buffer_sec=WAVEFORM_BUFFER_SEC, spike_bin_sec=SPIKE_BIN_SEC):
+                 waveform_spike_count=WAVEFORM_SPIKE_COUNT, spike_bin_sec=SPIKE_BIN_SEC):
         super().__init__(parent)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -46,7 +46,7 @@ class PgCanvas(QtWidgets.QWidget):
         self.spike_plot.setMouseEnabled(x=True, y=True)
 
         self.wf_plot = self.glw.addPlot(row=1, col=2)
-        self.wf_plot.setTitle(f"Averaged spike waveform (last {waveform_buffer_sec}s)")
+        self.wf_plot.setTitle(f"Spike waveforms (last {waveform_spike_count} spikes)")
         self.wf_plot.setLabel('left',   'U [uV]')
         self.wf_plot.setLabel('bottom', 't [ms]')
         self.wf_plot.showGrid(x=True, y=True, alpha=0.3)
@@ -56,6 +56,9 @@ class PgCanvas(QtWidgets.QWidget):
         self.raw_curve   = self.raw_plot.plot(  pen=pg.mkPen("#4FC3F7", width=1))
         self.psd_curve   = self.psd_plot.plot(  pen=pg.mkPen("#f62d2d", width=2))
         self.spike_curve = self.spike_plot.plot(pen=pg.mkPen("#20C814", width=2))
+        self.wf_trace_curve = self.wf_plot.plot(
+            pen=pg.mkPen((190, 190, 190, 70), width=1)
+        )
         self.wf_curve    = self.wf_plot.plot(   pen=pg.mkPen("#e840b3", width=2))
 
         self.wf_upper = self.wf_plot.plot(pen=None)

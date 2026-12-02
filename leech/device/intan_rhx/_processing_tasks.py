@@ -101,7 +101,7 @@ class _ProcessingResult:
         'has_psd_update', 'has_spike_update',
         'selected_ch',
         'psd_f', 'psd_db',
-        'wf_t_ms', 'wf_mu', 'wf_sem',
+        'wf_t_ms', 'wf_traces', 'wf_mu', 'wf_sem',
         'spike_times_cache', 'last_scan_sample',
         'hist_minute_idx', 'hist_counts',
         'hist_states', 'last_scans',
@@ -163,9 +163,9 @@ def _update_histogram_state(spike_times, last_time_s, state, bin_sec):
 
 def _run_all_channels(signal_matrix, t, fs, selected_ch, all_spike_caches,
                       last_scans, do_psd, do_spike, hist_states, abs_start=0,
-                      psd_buffer_sec=10, waveform_buffer_sec=10, spike_bin_sec=5,
+                      psd_buffer_sec=10, waveform_spike_count=30, spike_bin_sec=5,
                       filter_state=None, median_window_sec=5.0, psd_signal=None,
-                      num_channels=None):
+                      num_channels=None, wf_t=None, wf_signal=None):
     """Vectorized matrix pipeline: spike detection + histogram for all channels.
 
     ``filter_state`` carries the sosfilt delay line and a trailing window of
@@ -297,27 +297,28 @@ def _run_all_channels(signal_matrix, t, fs, selected_ch, all_spike_caches,
                 result.hist_counts = counts
 
             # waveforms for selected channel only
-            if ch == selected_ch and new_cache:
+            if (ch == selected_ch and new_cache
+                    and wf_t is not None and wf_signal is not None and wf_t.size):
                 spike_arr = np.asarray(new_cache, dtype=float)
-                current_time = float(t[-1]) if t.size else 0.0
-                wf_spike_arr = spike_arr[spike_arr >= current_time - waveform_buffer_sec]
-                if wf_spike_arr.size >= 1 and t.size:
-                    pk_indices = np.searchsorted(t, wf_spike_arr, side='left').astype(int)
-                    if pk_indices.size:
-                        pk_indices = np.clip(pk_indices, 0, max(0, n_samp - 1))
-                        left_idx = np.maximum(pk_indices - 1, 0)
-                        use_left = np.abs(t[left_idx] - wf_spike_arr) <= np.abs(t[pk_indices] - wf_spike_arr)
-                        pk_indices = np.where(use_left, left_idx, pk_indices)
+                wf_spike_arr = spike_arr[(spike_arr >= wf_t[0]) & (spike_arr <= wf_t[-1])]
+                if waveform_spike_count and waveform_spike_count > 0:
+                    wf_spike_arr = wf_spike_arr[-int(waveform_spike_count):]
+                if wf_spike_arr.size >= 1:
+                    pk_indices = np.searchsorted(wf_t, wf_spike_arr, side='left').astype(int)
+                    pk_indices = np.clip(pk_indices, 0, max(0, wf_t.size - 1))
+                    left_idx = np.maximum(pk_indices - 1, 0)
+                    use_left = np.abs(wf_t[left_idx] - wf_spike_arr) <= np.abs(wf_t[pk_indices] - wf_spike_arr)
+                    pk_indices = np.where(use_left, left_idx, pk_indices)
                     pk_indices = np.unique(pk_indices)
-                    pk_indices = pk_indices[(pk_indices > 0) & (pk_indices < n_samp)]
+                    pk_indices = pk_indices[(pk_indices > 0) & (pk_indices < wf_t.size)]
                     try:
                         pre_samp = int(round((_spike_plot.PRE_MS / 1000.0) * fs))
                         post_samp = int(round((_spike_plot.POST_MS / 1000.0) * fs))
                         seg_start = max(0, int(pk_indices[0]) - pre_samp - 2)
-                        seg_end = min(n_samp, int(pk_indices[-1]) + post_samp + 3)
+                        seg_end = min(wf_t.size, int(pk_indices[-1]) + post_samp + 3)
                         if seg_end - seg_start >= 10:
                             x_hp_seg = _spike_count.bandpass_filt(
-                                signal_matrix[selected_ch, seg_start:seg_end].astype(float),
+                                wf_signal[seg_start:seg_end].astype(float),
                                 fs, _spike_count.HP_SPIKE_BAND, order=3,
                             )
                             pk_local = pk_indices - seg_start
@@ -328,6 +329,7 @@ def _run_all_channels(signal_matrix, t, fs, selected_ch, all_spike_caches,
                             )
                             if W.shape[0] >= 1:
                                 result.wf_t_ms = (np.arange(W.shape[1], dtype=np.float64) / fs) * 1000.0 - _spike_plot.PRE_MS
+                                result.wf_traces = W
                                 result.wf_mu = W.mean(axis=0)
                                 result.wf_sem = W.std(axis=0) / max(np.sqrt(W.shape[0]), 1)
                     except Exception:
