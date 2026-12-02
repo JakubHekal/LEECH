@@ -25,7 +25,7 @@ from .processing import PSD_YLIM_MIN, PSD_YLIM_MAX, SPIKE_INCREMENTAL_MIN_SAMPLE
 from .canvas import PgCanvas
 
 DEFAULT_PSDS = _proc_cfg.PSD_BUFFER_SEC
-DEFAULT_WAVEFORM = _proc_cfg.WAVEFORM_BUFFER_SEC
+DEFAULT_WAVEFORM_COUNT = _proc_cfg.WAVEFORM_SPIKE_COUNT
 DEFAULT_SPIKE_BIN = _proc_cfg.SPIKE_BIN_SEC
 
 
@@ -51,7 +51,7 @@ class IntanDeviceTab(DataTab):
         self._hist_last_time_s = 0.0
         self._last_proc_abs_start = 0
         self._psd_buffer_sec = load_plot_setting("psd_buffer_sec", DEFAULT_PSDS)
-        self._waveform_buffer_sec = load_plot_setting("waveform_buffer_sec", DEFAULT_WAVEFORM)
+        self._waveform_spike_count = load_plot_setting("waveform_spike_count", DEFAULT_WAVEFORM_COUNT)
         self._spike_bin_sec = load_plot_setting("spike_bin_sec", DEFAULT_SPIKE_BIN)
         self._latest_psd_f = None
         self._latest_psd_db = None
@@ -128,7 +128,7 @@ class IntanDeviceTab(DataTab):
         self.canvas = PgCanvas(
             self,
             psd_buffer_sec=self._psd_buffer_sec,
-            waveform_buffer_sec=self._waveform_buffer_sec,
+            waveform_spike_count=self._waveform_spike_count,
             spike_bin_sec=self._spike_bin_sec,
         )
         layout.addWidget(self.canvas, 1)
@@ -213,8 +213,8 @@ class IntanDeviceTab(DataTab):
              "Power spectrum (last {}s)"),
             ('spike', 'Bin width', '_spike_bin_sec', [5, 10, 15, 20, 30, 60],
              "Spike counts ({}s bins)"),
-            ('wf', 'Window size', '_waveform_buffer_sec', [5, 10, 20, 30, 60],
-             "Averaged spike waveform (last {}s)"),
+            ('wf', 'Spike count', '_waveform_spike_count', [10, 20, 30, 50, 100],
+             "Spike waveforms (last {} spikes)"),
         ):
             plot_item = self._plot_item_for_key(key)
             if plot_item is None:
@@ -233,17 +233,19 @@ class IntanDeviceTab(DataTab):
     def _set_window_sec(self, setting_attr, sec, title_format):
         setattr(self, setting_attr, sec)
         key = {'_psd_buffer_sec': 'psd_buffer_sec',
-               '_waveform_buffer_sec': 'waveform_buffer_sec',
+               '_waveform_spike_count': 'waveform_spike_count',
                '_spike_bin_sec': 'spike_bin_sec'}[setting_attr]
         save_plot_setting(key, sec)
         plot_key = {'_psd_buffer_sec': 'psd',
-                    '_waveform_buffer_sec': 'wf',
+                    '_waveform_spike_count': 'wf',
                     '_spike_bin_sec': 'spike'}[setting_attr]
         plot_item = self._plot_item_for_key(plot_key)
         if plot_item:
             plot_item.setTitle(title_format.format(sec))
         if setting_attr == '_spike_bin_sec':
             self._schedule_spike_rebin_task()
+        elif setting_attr == '_waveform_spike_count':
+            self._next_proc_t = 0.0
 
     def on_data(self, chunk: np.ndarray):
         ingest_t0 = time.perf_counter()
@@ -296,11 +298,14 @@ class IntanDeviceTab(DataTab):
                 if psd_n > 0:
                     _, psd_signal = self._ring.read_tail(psd_n, ch_idx=ch)
 
+            wf_t = None
+            wf_signal = None
             if should_run_spike:
                 spike_n = int(max(SPIKE_INCREMENTAL_MIN_SAMPLES, gap) + SPIKE_OVERLAP_SAMPLES)
                 tail_n = min(stored, spike_n)
                 t_tail, sig_matrix = self._ring.read_tail_matrix(tail_n)
                 abs_start = self._ring.total - t_tail.size
+                wf_t, wf_signal = self._read_waveform_tail(ch, stored)
             else:
                 t_tail = np.array([], dtype=np.float64)
                 sig_matrix = np.empty((0, 0), dtype=np.float32)
@@ -319,15 +324,27 @@ class IntanDeviceTab(DataTab):
                 self._hist_states,
                 abs_start,
                 psd_buffer_sec=self._psd_buffer_sec,
-                waveform_buffer_sec=self._waveform_buffer_sec,
+                waveform_spike_count=self._waveform_spike_count,
                 spike_bin_sec=self._spike_bin_sec,
                 filter_state=self._filter_state,
                 psd_signal=psd_signal,
                 num_channels=self.num_channels,
+                wf_t=wf_t,
+                wf_signal=wf_signal,
             )
 
         self._tel_ingest_ms_total += (time.perf_counter() - ingest_t0) * 1000.0
         self._emit_telemetry_if_due("neural")
+
+    def _read_waveform_tail(self, ch, stored):
+        """Read selected channel from the oldest of the last N spikes to now."""
+        n = max(1, int(self._waveform_spike_count))
+        cache = self._spike_times_cache.get(ch) or []
+        now_t = float(self.sample_counter) / max(float(self.sampling_rate), 1e-9)
+        first_t = min(float(cache[-n]), now_t) if cache else now_t - 5.0
+        span_s = max(0.01, now_t - first_t) + 0.01
+        wf_n = min(int(stored), max(1, int(np.ceil(span_s * self.sampling_rate))))
+        return self._ring.read_tail(wf_n, ch_idx=ch)
 
     def _on_processing_result(self, result):
         now = time.perf_counter()
@@ -505,6 +522,16 @@ class IntanDeviceTab(DataTab):
                 span = min(MAX_ZOOM_SEC, max(MIN_ZOOM_SEC, x_end - x_start))
                 x_start = max(earliest, min(x_start, latest - span))
                 x_end = x_start + span
+            self._suspend_follow_detection = True
+            try:
+                self.canvas.raw_plot.setLimits(
+                    xMin=max(0.0, earliest),
+                    xMax=max(0.1, latest + 0.1),
+                    minXRange=MIN_ZOOM_SEC,
+                    maxXRange=MAX_ZOOM_SEC,
+                )
+            finally:
+                self._suspend_follow_detection = False
             x_env, y_env = self._model.read(x_start, x_end, MAX_DISPLAY_POINTS, ch)
             if x_env.size:
                 self.canvas.raw_curve.setData(x_env.copy(), y_env.copy(), antialias=False)
@@ -573,17 +600,35 @@ class IntanDeviceTab(DataTab):
                 self.canvas.wf_curve.setData(r.wf_t_ms, r.wf_mu)
                 self.canvas.wf_upper.setData(r.wf_t_ms, r.wf_mu + r.wf_sem)
                 self.canvas.wf_lower.setData(r.wf_t_ms, r.wf_mu - r.wf_sem)
+                traces = getattr(r, 'wf_traces', None)
+                if traces is not None and traces.size:
+                    n_tr, n_pts = traces.shape
+                    tx = np.full((n_tr, n_pts + 1), np.nan)
+                    ty = np.full((n_tr, n_pts + 1), np.nan)
+                    tx[:, :n_pts] = r.wf_t_ms
+                    ty[:, :n_pts] = traces
+                    self.canvas.wf_trace_curve.setData(tx.ravel(), ty.ravel())
+                else:
+                    self.canvas.wf_trace_curve.setData([], [])
                 self._latest_wf_t_ms = np.asarray(r.wf_t_ms).copy()
                 self._latest_wf_mu = np.asarray(r.wf_mu).copy()
                 if self._follow_axes['wf']:
+                    peak = max(
+                        float(np.max(np.abs(r.wf_mu + r.wf_sem))),
+                        float(np.max(np.abs(r.wf_mu - r.wf_sem))),
+                    )
+                    if traces is not None and traces.size:
+                        peak = max(peak, float(np.max(np.abs(traces))))
+                    y_lim = max(WAVEFORM_YLIM_ABS_UV, peak * 1.2)
                     self._suspend_follow_detection = True
                     try:
                         self.canvas.wf_plot.setXRange(float(r.wf_t_ms[0]), float(r.wf_t_ms[-1]), padding=0)
-                        self.canvas.wf_plot.setYRange(-WAVEFORM_YLIM_ABS_UV, WAVEFORM_YLIM_ABS_UV, padding=0)
+                        self.canvas.wf_plot.setYRange(-y_lim, y_lim, padding=0)
                     finally:
                         self._suspend_follow_detection = False
             else:
                 self.canvas.wf_curve.setData([], [])
+                self.canvas.wf_trace_curve.setData([], [])
                 self.canvas.wf_upper.setData([], [])
                 self.canvas.wf_lower.setData([], [])
                 self._latest_wf_t_ms = None
@@ -613,6 +658,7 @@ class IntanDeviceTab(DataTab):
         self.canvas.raw_curve.setData([], [])
         self.canvas.psd_curve.setData([], [])
         self.canvas.spike_curve.setData([], [])
+        self.canvas.wf_trace_curve.setData([], [])
         self.canvas.wf_curve.setData([], [])
         self.canvas.wf_upper.setData([], [])
         self.canvas.wf_lower.setData([], [])

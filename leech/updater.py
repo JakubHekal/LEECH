@@ -6,7 +6,7 @@ from typing import Optional
 
 from PyQt5 import QtCore
 
-GITHUB_REPO = "JakubHekal/IntanRHXLiveFeed"
+GITHUB_REPO = "JakubHekal/LEECH"
 API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 
