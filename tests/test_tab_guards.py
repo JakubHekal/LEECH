@@ -1,0 +1,91 @@
+import os
+import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import numpy as np
+from PyQt5.QtWidgets import QApplication
+
+
+def _chunk(rng, n, spikes=()):
+    y = (rng.standard_normal((1, n)) * 8.0).astype(np.float32)
+    for p in spikes:
+        y[0, p:p + 20] += -400.0
+    return y
+
+
+class TabGuardTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_intan_single_flight_prevents_double_count(self):
+        from leech.device.intan_rhx.tab import IntanDeviceTab
+
+        tab = IntanDeviceTab(sample_rate=20000.0, num_channels=1)
+        calls = []
+        tab._proc_worker.schedule = lambda fn, *a, **k: calls.append((fn, a, k))
+        rng = np.random.default_rng(3)
+        try:
+            tab.on_data(_chunk(rng, 4000, spikes=(1000,)))
+            tab.on_data(_chunk(rng, 4000, spikes=(1000,)))
+            # Second chunk arrived while first task unapplied: no schedule.
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(tab._proc_in_flight)
+
+            fn, args, kwargs = calls[0]
+            tab._on_processing_result(fn(*args, **kwargs))
+            self.assertFalse(tab._proc_in_flight)
+
+            tab._next_proc_t = 0.0
+            tab.on_data(_chunk(rng, 4000, spikes=(1000,)))
+            self.assertEqual(len(calls), 2)
+            fn, args, kwargs = calls[1]
+            tab._on_processing_result(fn(*args, **kwargs))
+
+            cache = tab._spike_times_cache.get(0, [])
+            hist_sum = int(tab._hist_states[0]['counts'].sum())
+            self.assertEqual(hist_sum, len(cache))
+            self.assertGreater(len(cache), 0)
+        finally:
+            tab.shutdown()
+            tab.deleteLater()
+
+    def test_intan_stale_session_result_dropped(self):
+        from leech.device.intan_rhx.tab import IntanDeviceTab
+
+        tab = IntanDeviceTab(sample_rate=20000.0, num_channels=1)
+        try:
+            tab._proc_in_flight = True
+            tab.clear()
+            self.assertFalse(tab._proc_in_flight)
+            result = type('R', (), {'session_id': 0, 'selected_ch': 0})()
+            tab._on_processing_result(result)
+            self.assertNotIn(0, tab._channel_results)
+        finally:
+            tab.shutdown()
+            tab.deleteLater()
+
+    def test_smu_plot_shows_raw_values_no_garbage(self):
+        from leech.device.minismu.tab import SmuDeviceTab, _si_scale
+
+        tab = SmuDeviceTab(sample_rate=10.0)
+        try:
+            v = 1.0 + 0.5 * np.sin(np.arange(30) / 5.0)
+            i = 1e-3 * np.linspace(0.0, 2.0, 30)
+            tab.on_data(np.vstack([v, i]).astype(np.float64))
+            tab.render()
+            xd, yd = tab.canvas.voltage_curve.getData()
+            self.assertTrue(np.all(np.isfinite(yd)))
+            base, _ = _si_scale(float(np.max(np.abs(v))))
+            self.assertAlmostEqual(float(np.max(yd)) * base, float(np.max(v)), places=5)
+
+            tab.on_device_configured(2, ['CH1', 'CH2'], 100.0)
+            self.assertEqual(tab._ring.sample_rate, 100.0)
+            self.assertFalse(hasattr(tab, '_model'))
+        finally:
+            tab.deleteLater()
+
+
+if __name__ == "__main__":
+    unittest.main()

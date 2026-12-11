@@ -401,6 +401,8 @@ class _RunnerThread(QtCore.QThread):
                     time.sleep(0.1)
                 deadline += time.perf_counter() - pause_start
                 last_data_time = time.perf_counter()
+            iter_t0 = time.perf_counter()
+            n_samp = 0
             try:
                 data = device.read_data()
             except Exception:
@@ -408,6 +410,7 @@ class _RunnerThread(QtCore.QThread):
             if data is not None:
                 arr = np.asarray(data)
                 if arr.ndim == 2 and arr.shape[1] > 0:
+                    n_samp = int(arr.shape[1])
                     if storage is not None:
                         marker_info = (
                             {0: {"id": step_idx + 1, "name": label}}
@@ -431,7 +434,14 @@ class _RunnerThread(QtCore.QThread):
                 append_telemetry_line(f"acq_stall | {step_idx} | {device_name} | Stream | no data for 5s")
                 print(f"[Runner] {msg}")
             remaining = deadline - time.perf_counter()
-            time.sleep(min(0.01, max(0, remaining)) if remaining > 0 else 0.001)
+            if n_samp > 0 and sr > 0:
+                # Pace polling to the device rate: tabs/storage timestamp by
+                # sample count / sr, so unpaced 1-sample polls dilate time.
+                pace = n_samp / float(sr) - (time.perf_counter() - iter_t0)
+                delay = min(max(pace, 0.001), max(0.001, remaining))
+            else:
+                delay = min(0.01, max(0, remaining)) if remaining > 0 else 0.001
+            time.sleep(delay)
 
         if not self._abort and not stalled and not getattr(device, "connected", True):
             self._report_error(device_name, "Device disconnected during stream")

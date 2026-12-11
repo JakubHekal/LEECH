@@ -1,5 +1,5 @@
 import numpy as np
-from scipy.signal import butter, sosfilt
+from scipy.signal import butter, find_peaks, sosfilt
 
 from .processing import psd as _psd
 from .processing import spike_count as _spike_count
@@ -105,7 +105,7 @@ class _ProcessingResult:
         'spike_times_cache', 'last_scan_sample',
         'hist_minute_idx', 'hist_counts',
         'hist_states', 'last_scans',
-        'all_spike_caches', 'filter_state',
+        'all_spike_caches', 'filter_state', 'session_id',
     )
 
     def __init__(self):
@@ -136,6 +136,10 @@ def _update_histogram_state(spike_times, last_time_s, state, bin_sec):
     else:
         if total_bins > counts.size:
             counts = np.pad(counts, (0, total_bins - counts.size), mode='constant')
+        else:
+            # Never mutate the caller's array in place: it may be the tab's
+            # live (rendered) hist state, aliased with a scheduled task.
+            counts = counts.copy()
         # ponytail: time-based incremental — bin only spikes after prev_last_t.
         # Replaces count-based slice which broke when segment sizes varied.
         spike_arr = np.asarray(spike_times, dtype=np.float64) if cur_count else np.array([], dtype=np.float64)
@@ -165,7 +169,7 @@ def _run_all_channels(signal_matrix, t, fs, selected_ch, all_spike_caches,
                       last_scans, do_psd, do_spike, hist_states, abs_start=0,
                       psd_buffer_sec=10, waveform_spike_count=30, spike_bin_sec=5,
                       filter_state=None, median_window_sec=5.0, psd_signal=None,
-                      num_channels=None, wf_t=None, wf_signal=None):
+                      num_channels=None, wf_t=None, wf_signal=None, session_id=0):
     """Vectorized matrix pipeline: spike detection + histogram for all channels.
 
     ``filter_state`` carries the sosfilt delay line and a trailing window of
@@ -173,6 +177,7 @@ def _run_all_channels(signal_matrix, t, fs, selected_ch, all_spike_caches,
     which keeps the analysis off the full display tail.
     """
     result = _ProcessingResult()
+    result.session_id = int(session_id)
     result.selected_ch = selected_ch
     result.has_psd_update = do_psd
     result.has_spike_update = do_spike
@@ -256,12 +261,27 @@ def _run_all_channels(signal_matrix, t, fs, selected_ch, all_spike_caches,
                 t_rel = max(0, t.size - 1)
 
             z = 0.6745 * (scan_all[ch, off:] - med[ch, 0]) / mad[ch, 0]
-            peak_idx = np.where(np.abs(z) > _spike_count.SPIKE_Z_THR)[0]
+            # Negative troughs only, located at the extremum (not the
+            # threshold crossing). The causal detection filter turns one
+            # spike into a biphasic wave whose second lobe can exceed the
+            # first, so polarity is decided by the FIRST extremum: a trough
+            # preceded by a comparable positive peak is the ringing lobe of
+            # a positive spike — veto it. Look-back is 2x refractory to also
+            # catch the second ringing lobe (~2-3 ms after a large spike).
+            thr = float(_spike_count.SPIKE_Z_THR)
+            peak_idx, _ = find_peaks(-z, height=thr, distance=refractory)
+            if peak_idx.size:
+                pos_pk, _ = find_peaks(z, height=thr, distance=refractory)
+                if pos_pk.size:
+                    keep = []
+                    for idx in peak_idx:
+                        before = pos_pk[(pos_pk < idx) & (pos_pk >= idx - 2 * refractory)]
+                        if before.size and np.any(np.abs(z[before]) >= 0.5 * abs(z[idx])):
+                            continue
+                        keep.append(idx)
+                    peak_idx = np.asarray(keep, dtype=int)
 
             if peak_idx.size > 0:
-                keep = np.concatenate([[True], np.diff(peak_idx) >= refractory])
-                peak_idx = peak_idx[keep]
-
                 if _spike_count.AMP_MIN_UV is not None or _spike_count.AMP_MAX_UV is not None:
                     amps = np.abs(scan_all[ch, off + peak_idx])
                     amp_keep = np.ones_like(peak_idx, dtype=bool)
@@ -322,6 +342,15 @@ def _run_all_channels(signal_matrix, t, fs, selected_ch, all_spike_caches,
                                 fs, _spike_count.HP_SPIKE_BAND, order=3,
                             )
                             pk_local = pk_indices - seg_start
+                            # Detection ran on the causal-filtered signal;
+                            # re-align each marker to the trough of the
+                            # zero-phase segment so the peak sits at 0 ms.
+                            adj = np.empty_like(pk_local)
+                            for i, p in enumerate(pk_local):
+                                a = max(0, int(p) - pre_samp)
+                                b = min(x_hp_seg.size, int(p) + pre_samp + 1)
+                                adj[i] = a + int(np.argmin(x_hp_seg[a:b]))
+                            pk_local = np.unique(adj)
                             _, W = _spike_plot.extract_waveforms(
                                 x_hp_seg, pk_local, fs,
                                 pre_ms=_spike_plot.PRE_MS,

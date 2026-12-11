@@ -31,7 +31,7 @@ class RingBuffer:
             self._y[:, pos:] = y[:, :tail]
             rem = n - tail
             self._t[:rem] = t[tail:]
-            self._y[:, :rem] = y[:, rem:]
+            self._y[:, :rem] = y[:, tail:]
 
     def _gather(self, pos: int, n: int):
         tail = self.cap - pos
@@ -147,6 +147,10 @@ class MinMaxModel:
         self.version = 0
         self._cache = None
         self._cache_key = None
+        # Empty buckets must not read back stale/uninitialized values.
+        self._x[:] = np.nan
+        self._min[:] = np.inf
+        self._max[:] = -np.inf
 
     def resize(self, num_channels: int):
         if num_channels == self.num_channels:
@@ -255,6 +259,11 @@ class MinMaxModel:
         x_out[1::2] = x_right
         y_out[0::2] = mn
         y_out[1::2] = mx
+        # Never-written buckets (sparse input) become gaps, not garbage.
+        bad = ~np.isfinite(y_out) | ~np.isfinite(x_out)
+        if np.any(bad):
+            x_out[bad] = np.nan
+            y_out[bad] = np.nan
         self._cache_key = key
         self._cache = (x_out, y_out)
         return self._cache

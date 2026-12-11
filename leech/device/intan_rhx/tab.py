@@ -71,6 +71,7 @@ class IntanDeviceTab(DataTab):
         self._next_proc_t = 0.0
         self._psd_pending = False
         self._spike_pending = False
+        self._proc_in_flight = False
         self._session_id = 0
         self._task_id_counter = 0
         self._active_expensive_task_id = {}
@@ -160,8 +161,14 @@ class IntanDeviceTab(DataTab):
             minute_idx = hist_state.get('minute_idx_cache')
             counts = hist_state.get('counts')
             if minute_idx is not None and counts is not None:
-                self.canvas.spike_curve.setData(minute_idx, counts)
+                self._set_spike_hist(minute_idx, counts)
                 self._spike_pending = True
+
+    def _set_spike_hist(self, minute_idx, counts):
+        # minute_idx holds bin starts (min); bars centered on each bin.
+        centres = np.asarray(minute_idx, dtype=np.float64) + float(self._spike_bin_sec) / 120.0
+        self.canvas.spike_curve.setOpts(
+            x=centres, height=np.asarray(counts), width=float(self._spike_bin_sec) / 60.0)
 
     def _next_task_id(self):
         self._task_id_counter += 1
@@ -223,7 +230,8 @@ class IntanDeviceTab(DataTab):
             vb.menu.addSeparator()
             sub = QtWidgets.QMenu(label)
             for val in values:
-                a = sub.addAction(f"{val}s")
+                label = f"{val}" if setting_attr == '_waveform_spike_count' else f"{val}s"
+                a = sub.addAction(label)
                 a.triggered.connect(
                     lambda *a, v=val, s=setting_attr, t=title_fmt: self._set_window_sec(s, v, t)
                 )
@@ -279,8 +287,6 @@ class IntanDeviceTab(DataTab):
         now = time.perf_counter()
         do_proc = (not self._channel_results) or now >= self._next_proc_t
         do_psd = do_spike = do_proc
-        if do_proc:
-            self._last_proc_started = now
 
         stored = min(self._ring.total, self._ring.cap)
         # compute tail size for matrix read
@@ -289,7 +295,10 @@ class IntanDeviceTab(DataTab):
         should_run_spike = do_spike and (gap >= SPIKE_INCREMENTAL_MIN_SAMPLES)
         should_run_psd = do_psd
 
-        if should_run_psd or should_run_spike:
+        # Single-flight: the worker holds live state dicts by reference, so a
+        # second task scheduled before the first result is applied captures
+        # stale hist state and double-counts the previous batch.
+        if (should_run_psd or should_run_spike) and not self._proc_in_flight:
             # ponytail: PSD reads one channel, spike reads only the new gap.
             # Reading the whole 10 s x 128 matrix here cost 25-90 ms per update.
             psd_signal = None
@@ -313,6 +322,8 @@ class IntanDeviceTab(DataTab):
 
             self._last_proc_abs_start = abs_start
             self._hist_last_time_s = float(t_tail[-1]) if t_tail.size else self._hist_last_time_s
+            self._proc_in_flight = True
+            self._last_proc_started = time.perf_counter()
 
             self._proc_worker.schedule(
                 _run_all_channels,
@@ -331,6 +342,7 @@ class IntanDeviceTab(DataTab):
                 num_channels=self.num_channels,
                 wf_t=wf_t,
                 wf_signal=wf_signal,
+                session_id=int(self._session_id),
             )
 
         self._tel_ingest_ms_total += (time.perf_counter() - ingest_t0) * 1000.0
@@ -341,12 +353,21 @@ class IntanDeviceTab(DataTab):
         n = max(1, int(self._waveform_spike_count))
         cache = self._spike_times_cache.get(ch) or []
         now_t = float(self.sample_counter) / max(float(self.sampling_rate), 1e-9)
-        first_t = min(float(cache[-n]), now_t) if cache else now_t - 5.0
+        first_t = min(float(cache[max(0, len(cache) - n)]), now_t) if cache else now_t - 5.0
         span_s = max(0.01, now_t - first_t) + 0.01
         wf_n = min(int(stored), max(1, int(np.ceil(span_s * self.sampling_rate))))
         return self._ring.read_tail(wf_n, ch_idx=ch)
 
     def _on_processing_result(self, result):
+        if isinstance(result, BaseException):
+            self._proc_in_flight = False
+            return
+        sid = getattr(result, 'session_id', None)
+        if sid is not None and int(sid) != int(self._session_id):
+            # Stale (pre-clear/resize) result: drop without touching the
+            # in-flight flag of any newer task.
+            return
+        self._proc_in_flight = False
         now = time.perf_counter()
         duration = max(0.0, now - self._last_proc_started)
         self._next_proc_t = self._last_proc_started + min(2.0, max(0.5, 6.0 * duration))
@@ -370,6 +391,8 @@ class IntanDeviceTab(DataTab):
                 self._spike_pending = True
 
     def _on_expensive_task_result(self, result):
+        if isinstance(result, BaseException) or not isinstance(result, dict):
+            return
         task_type = str(result.get("task_type", ""))
         task_id = int(result.get("task_id", 0))
         session_id = int(result.get("session_id", -1))
@@ -543,7 +566,8 @@ class IntanDeviceTab(DataTab):
                     self.canvas.raw_plot.setXRange(x_start, x_end, padding=0)
                 finally:
                     self._suspend_follow_detection = False
-                peak = max(abs(float(y_env.min())), abs(float(y_env.max()))) if y_env.size else 0.0
+                _fin = y_env[np.isfinite(y_env)] if y_env.size else y_env
+                peak = max(abs(float(_fin.min())), abs(float(_fin.max()))) if _fin.size else 0.0
                 y_lim = max(0.2, peak * 1.2)
                 self._suspend_follow_detection = True
                 try:
@@ -581,7 +605,7 @@ class IntanDeviceTab(DataTab):
                 minute_idx = hist_state.get('minute_idx_cache')
                 counts = hist_state.get('counts')
             if minute_idx is not None and counts is not None:
-                self.canvas.spike_curve.setData(minute_idx, counts)
+                self._set_spike_hist(minute_idx, counts)
                 max_count = max(1, int(np.max(counts)) if counts.size else 1)
                 right_min = 0.0
                 if minute_idx.size:
@@ -657,7 +681,7 @@ class IntanDeviceTab(DataTab):
         self.canvas.raw_plot.setTitle(None)
         self.canvas.raw_curve.setData([], [])
         self.canvas.psd_curve.setData([], [])
-        self.canvas.spike_curve.setData([], [])
+        self.canvas.spike_curve.setOpts(x=[], height=[], width=float(self._spike_bin_sec) / 60.0)
         self.canvas.wf_trace_curve.setData([], [])
         self.canvas.wf_curve.setData([], [])
         self.canvas.wf_upper.setData([], [])
@@ -682,6 +706,8 @@ class IntanDeviceTab(DataTab):
         self._model.reset()
         self._psd_pending = False
         self._spike_pending = False
+        self._proc_in_flight = False
+        self._session_id += 1
         self._active_expensive_task_id = {}
         self._last_raw_render_t = 0.0
         self._last_psd_render_t = 0.0
@@ -783,6 +809,8 @@ class IntanDeviceTab(DataTab):
         self._last_spike_scan_sample.clear()
         self._hist_states.clear()
         self._filter_state = None
+        self._proc_in_flight = False
+        self._session_id += 1
 
     def set_receiving_state(self, receiving: bool):
         receiving = bool(receiving)

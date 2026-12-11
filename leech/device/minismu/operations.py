@@ -72,6 +72,8 @@ def force_current(runner, step_idx, device, device_name, params, duration):
             while runner._paused and not runner._abort:
                 time.sleep(0.1)
             deadline += time.perf_counter() - pause_start
+        iter_t0 = time.perf_counter()
+        n_samp = 0
         try:
             data = device.read_data()
         except Exception:
@@ -79,6 +81,7 @@ def force_current(runner, step_idx, device, device_name, params, duration):
         if data is not None:
             arr = np.asarray(data)
             if arr.ndim == 2 and arr.shape[1] > 0:
+                n_samp = int(arr.shape[1])
                 marker_info = (
                     {0: {"id": step_idx + 1, "name": label}} if first_chunk else None
                 )
@@ -88,7 +91,12 @@ def force_current(runner, step_idx, device, device_name, params, duration):
                 runner.data_received.emit(device_name, arr)
                 first_chunk = False
         remaining = deadline - time.perf_counter()
-        time.sleep(min(0.01, max(0, remaining)) if remaining > 0 else 0.01)
+        if n_samp > 0 and sr > 0:
+            pace = n_samp / float(sr) - (time.perf_counter() - iter_t0)
+            delay = min(max(pace, 0.001), max(0.001, remaining))
+        else:
+            delay = min(0.01, max(0, remaining)) if remaining > 0 else 0.01
+        time.sleep(delay)
 
     storage_error = storage.close()
     if storage_error is not None and not runner._abort:

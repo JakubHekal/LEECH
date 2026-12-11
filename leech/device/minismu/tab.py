@@ -4,7 +4,7 @@ from PyQt5 import QtWidgets
 import numpy as np
 
 from leech.gui.tabs.base import DataTab
-from leech.gui.ring_buffer import MinMaxModel, RingBuffer
+from leech.gui.ring_buffer import RingBuffer
 from leech.gui.plot_helpers import MAX_DISPLAY_POINTS, MIN_ZOOM_SEC
 from leech.telemetry_logger import append_telemetry_line
 from .canvas import SmuCanvas
@@ -32,7 +32,6 @@ class SmuDeviceTab(DataTab):
         self._render_dur_ms = 0.0
         self._last_render_t = 0.0
         self._ring = RingBuffer(sample_rate, 2, duration_sec=SMU_DISPLAY_WINDOW_SEC)
-        self._model = MinMaxModel(sample_rate, duration_sec=SMU_DISPLAY_WINDOW_SEC, num_channels=2)
         self._fps_frame_count = 0
         self._fps_last_t = time.perf_counter()
 
@@ -47,6 +46,25 @@ class SmuDeviceTab(DataTab):
 
         self._connect_plot_range_signals()
         self._install_plot_follow_context_actions()
+
+    def on_device_configured(self, num_channels, channel_labels, sample_rate=0.0):
+        # Base rebuild would use a 10 s ring; SMU keeps its 30 s window and
+        # has no MinMaxModel (its 1 kHz buckets are empty at SMU rates).
+        self.clear()
+        if sample_rate > 0:
+            self.sampling_rate = float(sample_rate)
+        self._ring = RingBuffer(self.sampling_rate, 2, duration_sec=SMU_DISPLAY_WINDOW_SEC)
+
+    def _read_window(self, x_start, x_end, ch_idx):
+        """Raw ring samples in [x_start, x_end], decimated to display points."""
+        sr = max(float(self.sampling_rate), 1e-9)
+        start = int(round(float(x_start) * sr))
+        stop = int(round(float(x_end) * sr)) + 1
+        xd, yd = self._ring.read_range(start, stop, ch_idx)
+        if xd.size > MAX_DISPLAY_POINTS:
+            step = int(np.ceil(xd.size / MAX_DISPLAY_POINTS))
+            xd, yd = xd[::step], yd[::step]
+        return xd, yd
 
     def _connect_plot_range_signals(self):
         for key, plot_item in [('voltage', self.canvas.voltage_plot),
@@ -91,7 +109,6 @@ class SmuDeviceTab(DataTab):
             y = np.array([[voltage], [current]], dtype=np.float64)
             self._ring.write(np.array([t], dtype=np.float64), y)
             self.sample_counter += 1
-            self._model.append_from_ring(self._ring)
             self.request_render()
         elif arr.ndim == 2:
             n = arr.shape[1]
@@ -107,7 +124,6 @@ class SmuDeviceTab(DataTab):
             y = np.vstack([voltage, current])
             self._ring.write(t, y)
             self.sample_counter += n
-            self._model.append_from_ring(self._ring)
             if self.sample_counter % 500 < n:
                 append_telemetry_line(
                     f"smutab | on_data | shape={arr.shape} "
@@ -133,7 +149,7 @@ class SmuDeviceTab(DataTab):
             if self._follow_axes[key]:
                 x_end = latest
                 x_start = max(earliest, x_end - SMU_DISPLAY_WINDOW_SEC)
-                xd, yd = self._model.read(x_start, x_end, MAX_DISPLAY_POINTS, ch_idx)
+                xd, yd = self._read_window(x_start, x_end, ch_idx)
                 if xd.size < 2:
                     curve.setData([], [])
                     continue
@@ -161,7 +177,7 @@ class SmuDeviceTab(DataTab):
                 span = max(MIN_ZOOM_SEC, min(SMU_DISPLAY_WINDOW_SEC, x_end - x_start))
                 x_start = max(earliest, min(x_start, latest - span))
                 x_end = min(latest, x_start + span)
-                xd, yd = self._model.read(x_start, x_end, MAX_DISPLAY_POINTS, ch_idx)
+                xd, yd = self._read_window(x_start, x_end, ch_idx)
                 if xd.size < 2:
                     curve.setData([], [])
                     continue
@@ -195,7 +211,6 @@ class SmuDeviceTab(DataTab):
 
     def clear(self):
         self._ring.clear()
-        self._model.reset()
         self.sample_counter = 0
         self.canvas.voltage_curve.setData([], [])
         self.canvas.current_curve.setData([], [])

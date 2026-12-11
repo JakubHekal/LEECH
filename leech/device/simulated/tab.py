@@ -71,9 +71,12 @@ class SimpleDeviceTab(DataTab):
             return
         self.curve.setData(xd.copy(), yd.copy())
 
-        y_range = float(np.max(yd)) - float(np.min(yd)) if yd.size else 1.0
+        _fin = yd[np.isfinite(yd)] if yd.size else yd
+        if not _fin.size:
+            return
+        y_range = float(np.max(_fin)) - float(np.min(_fin))
         y_pad = max(0.1, y_range * 0.1)
-        self.plot.setYRange(float(np.min(yd)) - y_pad, float(np.max(yd)) + y_pad, padding=0)
+        self.plot.setYRange(float(np.min(_fin)) - y_pad, float(np.max(_fin)) + y_pad, padding=0)
 
         self._render_dur_ms = (time.perf_counter() - t0) * 1000.0
         self._last_render_t = now
