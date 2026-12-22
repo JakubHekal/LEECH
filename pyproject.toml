@@ -1,6 +1,6 @@
 [project]
 name = "leech"
-version = "1.6.1"
+version = "1.6.2"
 description = "Live Electrophysiology Experiment Capture Hub"
 requires-python = ">=3.8"
 dependencies = [
