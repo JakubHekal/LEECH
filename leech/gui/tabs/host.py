@@ -24,6 +24,7 @@ class TabHost(QtWidgets.QWidget):
         # ponytail: multi-tab container, stores DataTab instances keyed by name
         self._tabs = {}   # tab key -> DataTab
         self._route = {}  # source (device) name -> [DataTab, ...]
+        self._receiving = False
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -31,6 +32,7 @@ class TabHost(QtWidgets.QWidget):
 
         self.tab_widget = QtWidgets.QTabWidget()
         self.tab_widget.setDocumentMode(True)
+        self.tab_widget.currentChanged.connect(self._on_active_tab_changed)
         # toolbar visibility handled per-tab
         layout.addWidget(self.tab_widget, 1)
 
@@ -45,6 +47,7 @@ class TabHost(QtWidgets.QWidget):
         pg.setConfigOption('antialias', True)
 
         self.render_timer = QtCore.QTimer(self)
+        self.render_timer.setTimerType(QtCore.Qt.PreciseTimer)
         self.render_timer.setInterval(1000 // PLOT_UPDATE_FREQ_HZ)
         self.render_timer.timeout.connect(self._render_all)
         self.render_timer.start()
@@ -137,11 +140,20 @@ class TabHost(QtWidgets.QWidget):
 
     # ── Render ─────────────────────────────────────────────────────────────
 
+    def _on_active_tab_changed(self, index):
+        tab = self.tab_widget.widget(index)
+        if tab is not None:
+            tab._render_requested = True
+
     def _render_all(self):
         t0 = time.perf_counter()
         did_work = False
+        active = self._active_tab()
         for tab in self._tabs.values():
-            if not getattr(tab, '_render_requested', False):
+            if tab is not active:
+                continue
+            requested = getattr(tab, '_render_requested', False)
+            if not requested and not self._receiving:
                 continue
             if hasattr(tab, 'render'):
                 tab._render_requested = False
@@ -159,6 +171,7 @@ class TabHost(QtWidgets.QWidget):
                 self._fps_last_t = now
 
     def set_receiving_state(self, receiving: bool):
+        self._receiving = bool(receiving)
         for tab in self._tabs.values():
             if hasattr(tab, 'set_receiving_state'):
                 tab.set_receiving_state(receiving)

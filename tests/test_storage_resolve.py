@@ -135,7 +135,7 @@ class StorageResolveTest(unittest.TestCase):
                 [],
             )
             loaded = ExperimentManager.load_run(run_path)
-            self.assertEqual(loaded["schema_version"], 3)
+            self.assertEqual(loaded["schema_version"], 4)
             self.assertEqual(loaded["storage"], {"format": "rhs", "data_dir": "raw"})
             self.assertEqual(loaded["devices"][0]["storage"]["format"], "rhs")
             self.assertEqual(loaded["devices"][1]["storage"]["format"], "hdf5")

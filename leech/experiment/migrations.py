@@ -5,7 +5,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from leech.system_ids import SYSTEM_DEVICE_ID, SYSTEM_DEVICE_TYPE
 
 CONFIG_SCHEMA_VERSION = 3
-RUN_SCHEMA_VERSION = 3
+RUN_SCHEMA_VERSION = 4
 _SYSTEM_DEVICE_NAMES = frozenset(("__System__", "System actions", SYSTEM_DEVICE_TYPE))
 _SYSTEM_OPERATION_IDS = frozenset(("wait_input", "log_event", "pause", "start_recording", "stop_recording"))
 
@@ -590,10 +590,36 @@ def _run_2_to_3(data):
     return result, warnings
 
 
+def _run_3_to_4(data):
+    result = deepcopy(data)
+    warnings = []
+    devices = result.get("devices")
+    if isinstance(devices, list):
+        for device in devices:
+            if not isinstance(device, dict):
+                continue
+            blocks = device.get("blocks")
+            if not isinstance(blocks, list):
+                continue
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                for old_key, new_key in (
+                    ("start_min", "start_s"),
+                    ("duration_min", "duration_s"),
+                ):
+                    if old_key in block:
+                        if new_key not in block:
+                            block[new_key] = block[old_key]
+                        del block[old_key]
+    result["schema_version"] = 4
+    return result, warnings
+
+
 def migrate_run_data(data):
     return _run_chain(
         data,
         RUN_SCHEMA_VERSION,
-        {0: _run_0_to_1, 1: _run_1_to_2, 2: _run_2_to_3},
+        {0: _run_0_to_1, 1: _run_1_to_2, 2: _run_2_to_3, 3: _run_3_to_4},
         "run",
     )

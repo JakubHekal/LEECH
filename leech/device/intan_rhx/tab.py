@@ -11,11 +11,11 @@ from leech.gui.ring_buffer import RingBuffer, MinMaxModel
 from leech.gui.widgets import MarkerDialog
 from leech.gui.plot_helpers import (
     DISPLAY_WINDOW_SEC, DISPLAY_BUFFER_SEC,
-    MAX_DISPLAY_POINTS, RAW_RENDER_HZ,
+    MAX_DISPLAY_POINTS,
     MIN_ZOOM_SEC, MAX_ZOOM_SEC,
 )
 from .plot_constants import (
-    DEFAULT_SAMPLING_RATE, PSD_RENDER_HZ, SPIKE_RENDER_HZ,
+    DEFAULT_SAMPLING_RATE,
     WAVEFORM_YLIM_ABS_UV, SPIKE_SCROLL_WINDOW_MIN,
 )
 from leech.device.background_worker import BackgroundWorker
@@ -71,6 +71,7 @@ class IntanDeviceTab(DataTab):
         self._next_proc_t = 0.0
         self._psd_pending = False
         self._spike_pending = False
+        self._proc_in_flight = False
         self._session_id = 0
         self._task_id_counter = 0
         self._active_expensive_task_id = {}
@@ -160,8 +161,14 @@ class IntanDeviceTab(DataTab):
             minute_idx = hist_state.get('minute_idx_cache')
             counts = hist_state.get('counts')
             if minute_idx is not None and counts is not None:
-                self.canvas.spike_curve.setData(minute_idx, counts)
+                self._set_spike_hist(minute_idx, counts)
                 self._spike_pending = True
+
+    def _set_spike_hist(self, minute_idx, counts):
+        # minute_idx holds bin starts (min); bars centered on each bin.
+        centres = np.asarray(minute_idx, dtype=np.float64) + float(self._spike_bin_sec) / 120.0
+        self.canvas.spike_curve.setOpts(
+            x=centres, height=np.asarray(counts), width=float(self._spike_bin_sec) / 60.0)
 
     def _next_task_id(self):
         self._task_id_counter += 1
@@ -223,7 +230,8 @@ class IntanDeviceTab(DataTab):
             vb.menu.addSeparator()
             sub = QtWidgets.QMenu(label)
             for val in values:
-                a = sub.addAction(f"{val}s")
+                label = f"{val}" if setting_attr == '_waveform_spike_count' else f"{val}s"
+                a = sub.addAction(label)
                 a.triggered.connect(
                     lambda *a, v=val, s=setting_attr, t=title_fmt: self._set_window_sec(s, v, t)
                 )
@@ -279,8 +287,6 @@ class IntanDeviceTab(DataTab):
         now = time.perf_counter()
         do_proc = (not self._channel_results) or now >= self._next_proc_t
         do_psd = do_spike = do_proc
-        if do_proc:
-            self._last_proc_started = now
 
         stored = min(self._ring.total, self._ring.cap)
         # compute tail size for matrix read
@@ -289,7 +295,10 @@ class IntanDeviceTab(DataTab):
         should_run_spike = do_spike and (gap >= SPIKE_INCREMENTAL_MIN_SAMPLES)
         should_run_psd = do_psd
 
-        if should_run_psd or should_run_spike:
+        # Single-flight: the worker holds live state dicts by reference, so a
+        # second task scheduled before the first result is applied captures
+        # stale hist state and double-counts the previous batch.
+        if (should_run_psd or should_run_spike) and not self._proc_in_flight:
             # ponytail: PSD reads one channel, spike reads only the new gap.
             # Reading the whole 10 s x 128 matrix here cost 25-90 ms per update.
             psd_signal = None
@@ -313,6 +322,8 @@ class IntanDeviceTab(DataTab):
 
             self._last_proc_abs_start = abs_start
             self._hist_last_time_s = float(t_tail[-1]) if t_tail.size else self._hist_last_time_s
+            self._proc_in_flight = True
+            self._last_proc_started = time.perf_counter()
 
             self._proc_worker.schedule(
                 _run_all_channels,
@@ -331,6 +342,7 @@ class IntanDeviceTab(DataTab):
                 num_channels=self.num_channels,
                 wf_t=wf_t,
                 wf_signal=wf_signal,
+                session_id=int(self._session_id),
             )
 
         self._tel_ingest_ms_total += (time.perf_counter() - ingest_t0) * 1000.0
@@ -341,12 +353,21 @@ class IntanDeviceTab(DataTab):
         n = max(1, int(self._waveform_spike_count))
         cache = self._spike_times_cache.get(ch) or []
         now_t = float(self.sample_counter) / max(float(self.sampling_rate), 1e-9)
-        first_t = min(float(cache[-n]), now_t) if cache else now_t - 5.0
+        first_t = min(float(cache[max(0, len(cache) - n)]), now_t) if cache else now_t - 5.0
         span_s = max(0.01, now_t - first_t) + 0.01
         wf_n = min(int(stored), max(1, int(np.ceil(span_s * self.sampling_rate))))
         return self._ring.read_tail(wf_n, ch_idx=ch)
 
     def _on_processing_result(self, result):
+        if isinstance(result, BaseException):
+            self._proc_in_flight = False
+            return
+        sid = getattr(result, 'session_id', None)
+        if sid is not None and int(sid) != int(self._session_id):
+            # Stale (pre-clear/resize) result: drop without touching the
+            # in-flight flag of any newer task.
+            return
+        self._proc_in_flight = False
         now = time.perf_counter()
         duration = max(0.0, now - self._last_proc_started)
         self._next_proc_t = self._last_proc_started + min(2.0, max(0.5, 6.0 * duration))
@@ -368,8 +389,12 @@ class IntanDeviceTab(DataTab):
                 self._psd_pending = True
             if getattr(result, 'has_spike_update', False) and getattr(result, 'hist_minute_idx', None) is not None:
                 self._spike_pending = True
+            if self._psd_pending or self._spike_pending:
+                self.request_render()
 
     def _on_expensive_task_result(self, result):
+        if isinstance(result, BaseException) or not isinstance(result, dict):
+            return
         task_type = str(result.get("task_type", ""))
         task_id = int(result.get("task_id", 0))
         session_id = int(result.get("session_id", -1))
@@ -394,6 +419,7 @@ class IntanDeviceTab(DataTab):
                     'last_t': data.get('last_time_s', self._hist_last_time_s),
                 }
                 self._spike_pending = True
+                self.request_render()
 
     def _schedule_spike_rebin_task(self):
         if not hasattr(self, '_exp_worker') or self._exp_worker is None:
@@ -505,56 +531,56 @@ class IntanDeviceTab(DataTab):
         did_work = False
         spike_did_work = False
 
-        if (now - self._last_raw_render_t) >= 1.0 / RAW_RENDER_HZ:
-            did_work = True
-            self._tel_raw_renders += 1
-            ch = self._current_channel_idx
-            earliest, latest = self._ring.raw_time_bounds()
-            if self._follow_axes['raw']:
+        did_work = True
+        self._tel_raw_renders += 1
+        ch = self._current_channel_idx
+        earliest, latest = self._ring.raw_time_bounds()
+        if self._follow_axes['raw']:
+            x_end = latest
+            x_start = max(0.0, x_end - DISPLAY_WINDOW_SEC)
+        else:
+            vr = self.canvas.raw_plot.vb.viewRange()[0]
+            x_start = float(vr[0]) if len(vr) >= 2 else 0.0
+            x_end = float(vr[1]) if len(vr) >= 2 else latest
+            if latest > 0.0 and x_end <= 0.0:
                 x_end = latest
-                x_start = max(0.0, x_end - DISPLAY_WINDOW_SEC)
-            else:
-                vr = self.canvas.raw_plot.vb.viewRange()[0]
-                x_start = float(vr[0]) if len(vr) >= 2 else 0.0
-                x_end = float(vr[1]) if len(vr) >= 2 else latest
-                if latest > 0.0 and x_end <= 0.0:
-                    x_end = latest
-                span = min(MAX_ZOOM_SEC, max(MIN_ZOOM_SEC, x_end - x_start))
-                x_start = max(earliest, min(x_start, latest - span))
-                x_end = x_start + span
+            span = min(MAX_ZOOM_SEC, max(MIN_ZOOM_SEC, x_end - x_start))
+            x_start = max(earliest, min(x_start, latest - span))
+            x_end = x_start + span
+        self._suspend_follow_detection = True
+        try:
+            self.canvas.raw_plot.setLimits(
+                xMin=max(0.0, earliest),
+                xMax=max(0.1, latest + 0.1),
+                minXRange=MIN_ZOOM_SEC,
+                maxXRange=MAX_ZOOM_SEC,
+            )
+        finally:
+            self._suspend_follow_detection = False
+        x_env, y_env = self._model.read(x_start, x_end, MAX_DISPLAY_POINTS, ch)
+        if x_env.size:
+            self.canvas.raw_curve.setData(x_env.copy(), y_env.copy(), antialias=False)
+        else:
+            self.canvas.raw_curve.setData([], [])
+        if self._follow_axes['raw']:
             self._suspend_follow_detection = True
             try:
-                self.canvas.raw_plot.setLimits(
-                    xMin=max(0.0, earliest),
-                    xMax=max(0.1, latest + 0.1),
-                    minXRange=MIN_ZOOM_SEC,
-                    maxXRange=MAX_ZOOM_SEC,
-                )
+                self.canvas.raw_plot.setXRange(x_start, x_end, padding=0)
             finally:
                 self._suspend_follow_detection = False
-            x_env, y_env = self._model.read(x_start, x_end, MAX_DISPLAY_POINTS, ch)
-            if x_env.size:
-                self.canvas.raw_curve.setData(x_env.copy(), y_env.copy(), antialias=False)
-            else:
-                self.canvas.raw_curve.setData([], [])
-            if self._follow_axes['raw']:
-                self._suspend_follow_detection = True
-                try:
-                    self.canvas.raw_plot.setXRange(x_start, x_end, padding=0)
-                finally:
-                    self._suspend_follow_detection = False
-                peak = max(abs(float(y_env.min())), abs(float(y_env.max()))) if y_env.size else 0.0
-                y_lim = max(0.2, peak * 1.2)
-                self._suspend_follow_detection = True
-                try:
-                    self.canvas.raw_plot.setYRange(-y_lim, y_lim, padding=0)
-                finally:
-                    self._suspend_follow_detection = False
-            self._sync_marker_lines(max(0.0, min(x_start, x_end)), max(0.0, max(x_start, x_end)))
-            self._last_raw_render_t = now
+            _fin = y_env[np.isfinite(y_env)] if y_env.size else y_env
+            peak = max(abs(float(_fin.min())), abs(float(_fin.max()))) if _fin.size else 0.0
+            y_lim = max(0.2, peak * 1.2)
+            self._suspend_follow_detection = True
+            try:
+                self.canvas.raw_plot.setYRange(-y_lim, y_lim, padding=0)
+            finally:
+                self._suspend_follow_detection = False
+        self._sync_marker_lines(max(0.0, min(x_start, x_end)), max(0.0, max(x_start, x_end)))
+        self._last_raw_render_t = now
 
         r = self._channel_results.get(self._current_channel_idx)
-        if r is not None and self._psd_pending and (now - self._last_psd_render_t) >= 1.0 / PSD_RENDER_HZ:
+        if r is not None and self._psd_pending:
             did_work = True
             if r.psd_f is not None and r.psd_db is not None:
                 self.canvas.psd_curve.setData(r.psd_f, r.psd_db)
@@ -571,7 +597,7 @@ class IntanDeviceTab(DataTab):
             self._psd_pending = False
             self._last_psd_render_t = now
 
-        if r is not None and self._spike_pending and (now - self._last_spike_render_t) >= 1.0 / SPIKE_RENDER_HZ:
+        if r is not None and self._spike_pending:
             did_work = True
             spike_did_work = True
             hist_state = self._hist_states.get(self._current_channel_idx)
@@ -581,7 +607,7 @@ class IntanDeviceTab(DataTab):
                 minute_idx = hist_state.get('minute_idx_cache')
                 counts = hist_state.get('counts')
             if minute_idx is not None and counts is not None:
-                self.canvas.spike_curve.setData(minute_idx, counts)
+                self._set_spike_hist(minute_idx, counts)
                 max_count = max(1, int(np.max(counts)) if counts.size else 1)
                 right_min = 0.0
                 if minute_idx.size:
@@ -657,7 +683,7 @@ class IntanDeviceTab(DataTab):
         self.canvas.raw_plot.setTitle(None)
         self.canvas.raw_curve.setData([], [])
         self.canvas.psd_curve.setData([], [])
-        self.canvas.spike_curve.setData([], [])
+        self.canvas.spike_curve.setOpts(x=[], height=[], width=float(self._spike_bin_sec) / 60.0)
         self.canvas.wf_trace_curve.setData([], [])
         self.canvas.wf_curve.setData([], [])
         self.canvas.wf_upper.setData([], [])
@@ -682,6 +708,8 @@ class IntanDeviceTab(DataTab):
         self._model.reset()
         self._psd_pending = False
         self._spike_pending = False
+        self._proc_in_flight = False
+        self._session_id += 1
         self._active_expensive_task_id = {}
         self._last_raw_render_t = 0.0
         self._last_psd_render_t = 0.0
@@ -783,6 +811,8 @@ class IntanDeviceTab(DataTab):
         self._last_spike_scan_sample.clear()
         self._hist_states.clear()
         self._filter_state = None
+        self._proc_in_flight = False
+        self._session_id += 1
 
     def set_receiving_state(self, receiving: bool):
         receiving = bool(receiving)

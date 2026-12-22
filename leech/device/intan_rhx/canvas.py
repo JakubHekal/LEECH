@@ -55,7 +55,9 @@ class PgCanvas(QtWidgets.QWidget):
 
         self.raw_curve   = self.raw_plot.plot(  pen=pg.mkPen("#4FC3F7", width=1))
         self.psd_curve   = self.psd_plot.plot(  pen=pg.mkPen("#f62d2d", width=2))
-        self.spike_curve = self.spike_plot.plot(pen=pg.mkPen("#20C814", width=2))
+        self.spike_curve = pg.BarGraphItem(x=[], height=[], width=spike_bin_sec / 60.0,
+                                           brush=pg.mkBrush("#20C814"))
+        self.spike_plot.addItem(self.spike_curve)
         self.wf_trace_curve = self.wf_plot.plot(
             pen=pg.mkPen((190, 190, 190, 70), width=1)
         )

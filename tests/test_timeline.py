@@ -43,6 +43,68 @@ class TimelineSmokeTest(unittest.TestCase):
         self.assertEqual(len(events), 4)
         self.assertEqual(timeline._devices[0][2], "__system__")
 
+    def test_duplicate_labels_activate_by_block_index(self):
+        timeline = ExperimentTimeline()
+        timeline.add_device("Dev", "unknown")
+        timeline.add_block(0, "Post", start=0, duration=300)
+        timeline.add_block(0, "Post", start=300, duration=300)
+
+        timeline.set_active_block("Dev", 1)
+
+        self.assertEqual(timeline._active_block, 1)
+        self.assertEqual(timeline._cursor_step_start, 300)
+        self.assertEqual(timeline._cursor_step_end, 600)
+        self.assertEqual(timeline._cursor_time, 300)
+
+        timeline.set_active_block("Dev", 5)
+        self.assertIsNone(timeline._active_block)
+
+    def test_concurrent_blocks_stay_active_until_next_start(self):
+        timeline = ExperimentTimeline()
+        timeline.add_device("A", "unknown")
+        timeline.add_device("B", "unknown")
+        timeline.add_block(0, "Stream", start=0, duration=10)
+        timeline.add_block(1, "Stream", start=0, duration=10)
+        timeline.add_block(0, "Stream", start=10, duration=10)
+        timeline.set_active_block("A", 0)
+        timeline.set_active_block("B", 0)
+        self.assertEqual(sorted(timeline._active_blocks), [(0, 0), (1, 0)])
+        timeline.set_active_block("A", 1)
+        self.assertEqual(timeline._active_blocks, [(0, 1)])
+
+    def test_build_sequence_keeps_block_index_for_duplicate_labels(self):
+        timeline = ExperimentTimeline()
+        timeline.add_device("Dev", "unknown")
+        timeline.add_block(0, "Post", start=0, duration=300)
+        timeline.add_block(0, "Post", start=300, duration=300)
+
+        class Fake:
+            main_stage = SimpleNamespace(timeline=timeline)
+
+        sequence = MainWindow._build_sequence_for_runner(Fake())
+        self.assertEqual([s._block_index for s in sequence], [0, 1])
+        self.assertEqual([s.parameters["block_label"] for s in sequence], ["Post", "Post"])
+
+    def test_runner_step_started_forwards_block_index(self):
+        from leech.experiment.experiment import SequenceStep
+        from leech.experiment.experiment_runner import _RunnerThread
+
+        events = []
+        thread = _RunnerThread([], [], Path("run"))
+        thread.step_started.connect(lambda *args: events.append(args))
+        step = SequenceStep(
+            action="Stream",
+            operation_id="Stream",
+            device_name="Dev",
+            parameters={"block_label": "Post", "duration_s": 300.0},
+        )
+        step._device_step_idx = 4
+        step._block_index = 1
+
+        thread._emit_group_start(step)
+
+        self.assertEqual(events, [(4, "Dev", "Stream", 300.0, "Post", 1)])
+
     def test_dirty_flag_marks_and_clears_title(self):
         with patch("leech.ui.load_recent_experiment", return_value=""):
             window = MainWindow()

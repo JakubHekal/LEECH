@@ -3,7 +3,7 @@ from scipy.signal import butter, filtfilt, find_peaks
 
 HP_SPIKE_BAND = (300.0, 5000.0)
 SPIKE_Z_THR = 6.0
-POLARITY = "both"
+POLARITY = "neg"
 REFRACTORY_MS = 1.0
 AMP_MIN_UV = 40.0
 AMP_MAX_UV = 700.0

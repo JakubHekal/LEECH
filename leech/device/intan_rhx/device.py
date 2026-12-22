@@ -8,6 +8,7 @@ Intan RHD/RHS recording controllers over TCP/IP.
 import time
 import socket
 import glob
+import math
 import os
 import shutil
 import subprocess
@@ -35,6 +36,7 @@ class IntanRHXDevice(Device):
     name = "Intan RHX"
     device_type = "rhx"
     config_version = 2
+    buffered_acquisition = True
     storage_format = "rhs"
     storage_globs = ("*.rhd", "*.rhs")
     replay_source_formats = frozenset(("rhs", "rhd", "native", "intan"))
@@ -80,6 +82,11 @@ class IntanRHXDevice(Device):
         self.data_socket = None
         self.send_delay = 0.05
         self._cmd_lock = threading.Lock()
+        self._reply_buffer = ""
+        self._prepared_recording = None
+        self._skip_stale_drain = False
+        self._blocks_per_write_ready = False
+        self._last_recording_folder = None
 
         self.buffer_duration_sec = buffer_duration_sec
         self.circular_buffer = None
@@ -121,10 +128,28 @@ class IntanRHXDevice(Device):
         self._sample_rate = float(value) if value is not None else None
 
     def _send(self, cmd, delay=None):
+        self._send_many([cmd], delay=delay)
+
+    def _send_many(self, cmds, delay=None, drain=True):
+        cmds = [str(c).strip().rstrip(";") for c in cmds if str(c).strip()]
+        if not cmds:
+            return
+        payload = "".join(f"{c};\n" for c in cmds).encode()
         with self._cmd_lock:
-            self.command_socket.sendall(cmd.rstrip("\n").encode() + b";\n")
-            time.sleep(delay if delay is not None else self.send_delay)
-            self._drain_command_reply()
+            if self.command_socket is None:
+                raise ConnectionError("Intan RHX command socket is not connected")
+            self.command_socket.sendall(payload)
+            wait = self.send_delay if delay is None else delay
+            if wait and wait > 0:
+                time.sleep(wait)
+            if drain:
+                self._drain_command_reply()
+
+    def _set_parameters_batch(self, params, delay=None):
+        self._send_many(
+            [f"set {param} {value}" for param, value in params],
+            delay=delay,
+        )
 
     def _drain_command_reply(self):
         """Consume any async error/reply the server queued for a 'set' command,
@@ -141,25 +166,71 @@ class IntanRHXDevice(Device):
         except OSError:
             pass
         finally:
-            self.command_socket.settimeout(2.0)
+            try:
+                self.command_socket.settimeout(2.0)
+            except OSError:
+                pass
+            self._reply_buffer = ""
+
+    def _read_return_line(self, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            while "\n" in self._reply_buffer:
+                line, self._reply_buffer = self._reply_buffer.split("\n", 1)
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("Return:"):
+                    return line + "\n"
+                append_telemetry_line(f"intanrhx | reply | {line}")
+            stripped = self._reply_buffer.strip()
+            if stripped.startswith("Return:"):
+                line = stripped.splitlines()[0]
+                self._reply_buffer = ""
+                return line + "\n"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                self.command_socket.settimeout(max(0.01, min(0.25, remaining)))
+                chunk = self.command_socket.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            finally:
+                try:
+                    self.command_socket.settimeout(2.0)
+                except OSError:
+                    pass
+            if not chunk:
+                break
+            self._reply_buffer += chunk.decode(errors="replace")
+        line = self._reply_buffer.strip()
+        self._reply_buffer = ""
+        if line and not line.startswith("Return:"):
+            append_telemetry_line(f"intanrhx | reply | {line}")
+        return line
 
     def set_parameter(self, param, value, delay=None):
         self._send(f"set {param} {value}\n", delay=delay)
 
     def get_parameter(self, param):
         with self._cmd_lock:
+            if self.command_socket is None:
+                raise ConnectionError("Intan RHX command socket is not connected")
+            self._drain_command_reply()
             self.command_socket.sendall(f"get {param};\n".encode())
-            time.sleep(self.send_delay)
-            return self.command_socket.recv(1024).decode()
+            return self._read_return_line()
 
     def enable_wide_channel(self, channels, port='a', status=True):
         if isinstance(channels, int):
             channels = [channels]
         elif not isinstance(channels, Iterable):
             raise TypeError("Channels must be an int, range, or iterable list.")
-        for ch in channels:
-            name = f"{port}-{ch:03d}"
-            self.set_parameter(f"{name}.tcpdataoutputenabled", 'true' if status else 'false')
+        enabled = 'true' if status else 'false'
+        cmds = [f"set {port}-{ch:03d}.tcpdataoutputenabled {enabled}" for ch in channels]
+        self._send_many(cmds)
 
     def clear_all_data_outputs(self):
         self._send("execute clearalldataoutputs\n")
@@ -460,6 +531,11 @@ class IntanRHXDevice(Device):
                 pass
             self.data_socket.settimeout(0.005)
             self._connected = True
+            self._enabled_param_cache = None
+            self._prepared_recording = None
+            self._skip_stale_drain = False
+            self._blocks_per_write_ready = False
+            self._reply_buffer = ""
             self._enable_tcp_keepalive_session()
             # ponytail: force a known-stopped controller before streaming; a board
             # left running by a previous failed close() desyncs blocksPerWrite,
@@ -552,22 +628,21 @@ class IntanRHXDevice(Device):
         else:
             to_on = desired - self._enabled_param_cache
             to_off = self._enabled_param_cache - desired
-        for name in sorted(to_on):
-            self.set_parameter(f"{name}.enabled", "true", delay=0.0)
-        for name in sorted(to_off):
-            self.set_parameter(f"{name}.enabled", "false", delay=0.0)
-        if to_on or to_off:
-            time.sleep(self.send_delay)
+        pairs = [(f"{name}.enabled", "true") for name in sorted(to_on)]
+        pairs += [(f"{name}.enabled", "false") for name in sorted(to_off)]
+        if pairs:
+            self._set_parameters_batch(pairs)
         self._enabled_param_cache = desired
 
     def _set_enabled_channels(self, indices: list[int]):
         indices = sorted(set(indices))
         self.clear_all_data_outputs()
-        for idx in indices:
-            port_idx = idx // 32
-            ch = idx % 32
-            if port_idx < 4:
-                self.enable_wide_channel(ch, port=self._PORTS[port_idx])
+        wide_cmds = [
+            f"set {self._PORTS[idx // 32]}-{idx % 32:03d}.tcpdataoutputenabled true"
+            for idx in indices if idx // 32 < 4
+        ]
+        if wide_cmds:
+            self._send_many(wide_cmds)
         self._enabled_channel_indices = indices
         self.num_channels = len(indices)
         self._update_read_size()
@@ -664,18 +739,24 @@ class IntanRHXDevice(Device):
         # doesn't misalign on leftover bytes from a previous stream geometry.
         # Never unbounded — it would eat live data forever when the controller
         # is already running (runmode set is a no-op then).
-        drain_deadline = time.monotonic() + 0.2
-        try:
-            self.data_socket.settimeout(0.01)
-            while time.monotonic() < drain_deadline:
-                if not self.data_socket.recv(self.read_size):
-                    break
-        except socket.timeout:
-            pass
-        except (ConnectionResetError, ConnectionAbortedError, OSError):
-            pass
-        finally:
-            self.data_socket.settimeout(0.005)
+        if getattr(self, "_skip_stale_drain", False):
+            self._skip_stale_drain = False
+        else:
+            drain_deadline = time.monotonic() + 0.2
+            try:
+                self.data_socket.settimeout(0.01)
+                while time.monotonic() < drain_deadline:
+                    if not self.data_socket.recv(self.read_size):
+                        break
+            except socket.timeout:
+                pass
+            except (ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                try:
+                    self.data_socket.settimeout(0.005)
+                except OSError:
+                    pass
         self._synced = False
         _intentional_stop = True
         try:
@@ -747,19 +828,22 @@ class IntanRHXDevice(Device):
             self._sample_rate = self.get_sample_rate()
         self.effective_fs = float(self._sample_rate)
         self.init_circular_buffer()
-        try:
-            self.set_blocks_per_write(1)
-            self.blocks_per_write = 1
-            self._update_read_size()
-            resp = self.get_parameter("TCPNumberDataBlocksPerWrite")
-            if resp.strip().split()[-1] != "1":
-                append_telemetry_line(
-                    f"intanrhx | warn | TCPNumberDataBlocksPerWrite="
-                    f"{resp.strip().split()[-1]} (expected 1) — server desynced"
-                )
-                print("[IntanRHX] Warning: TCPNumberDataBlocksPerWrite != 1 on server")
-        except Exception:
-            pass
+        if getattr(self, "_blocks_per_write_ready", False):
+            self._blocks_per_write_ready = False
+        else:
+            try:
+                self.set_blocks_per_write(1)
+                self.blocks_per_write = 1
+                self._update_read_size()
+                resp = self.get_parameter("TCPNumberDataBlocksPerWrite")
+                if resp.strip().split()[-1] != "1":
+                    append_telemetry_line(
+                        f"intanrhx | warn | TCPNumberDataBlocksPerWrite="
+                        f"{resp.strip().split()[-1]} (expected 1) — server desynced"
+                    )
+                    print("[IntanRHX] Warning: TCPNumberDataBlocksPerWrite != 1 on server")
+            except Exception:
+                pass
         self._connected = True
         self.streaming = True
         self.streaming_thread = threading.Thread(target=self._streaming_worker, daemon=True)
@@ -852,6 +936,71 @@ class IntanRHXDevice(Device):
         self.data_socket = None
         self._connected = False
         self.streaming = False
+        self._enabled_param_cache = None
+        self._prepared_recording = None
+        self._skip_stale_drain = False
+        self._blocks_per_write_ready = False
+        self._reply_buffer = ""
+
+    def _drain_stale_stream_data(self, timeout=0.02):
+        if self.data_socket is None:
+            self._skip_stale_drain = True
+            return
+        deadline = time.monotonic() + timeout
+        try:
+            self.data_socket.settimeout(0.005)
+            while time.monotonic() < deadline:
+                try:
+                    if not self.data_socket.recv(self.read_size):
+                        break
+                except socket.timeout:
+                    break
+        except OSError:
+            pass
+        finally:
+            try:
+                self.data_socket.settimeout(0.005)
+            except OSError:
+                pass
+        self._skip_stale_drain = True
+
+    def prepare_recording_session(self, path, prefix):
+        p = Path(path)
+        p.mkdir(parents=True, exist_ok=True)
+        self._set_parameters_batch([
+            ("TCPNumberDataBlocksPerWrite", 1),
+            ("createnewdirectory", "true"),
+            ("fileformat", "Traditional"),
+            ("filename.path", str(p)),
+            ("filename.basefilename", str(prefix)),
+        ])
+        self.blocks_per_write = 1
+        self._update_read_size()
+        self._prepared_recording = (p, str(prefix))
+        self._blocks_per_write_ready = True
+        self._drain_stale_stream_data()
+        return self._prepared_recording
+
+    def _start_prepared_recording(self, path, prefix):
+        self._send("set runmode record", delay=0.01)
+        self._prepared_recording = None
+        if self.get_run_mode() != 'record':
+            raise RuntimeError(
+                f"RHX refused runmode=record for {path / prefix} (mode={self.get_run_mode()!r}) — "
+                "is the board stopped and not already recording?")
+        # RHX appends _<YYMMDD_HHMMSS> to the base filename for the folder.
+        folder = None
+        deadline = time.perf_counter() + 2.0
+        while time.perf_counter() < deadline and folder is None:
+            hits = sorted((d for d in path.glob(f"{prefix}_*") if d.is_dir()),
+                          key=lambda d: d.stat().st_mtime)
+            if hits:
+                folder = hits[-1]
+            else:
+                time.sleep(0.01)
+        result = str(folder if folder is not None else path)
+        self._last_recording_folder = result
+        return result
 
     def start_recording_session(self, path, prefix):
         """Begin an RHX-native recording session (storage_mode='rhs').
@@ -861,32 +1010,66 @@ class IntanRHXDevice(Device):
         <path>/<prefix>_<YYMMDD_HHMMSS>/  — finalized by stop_acquisition().
         """
         p = Path(path)
-        p.mkdir(parents=True, exist_ok=True)
-        # ponytail: TCPNumberDataBlocksPerWrite must be set while stopped;
-        # runmode=record below makes the board run, so start_streaming()'s set is a no-op (rhs path).
-        self.set_blocks_per_write(1)
-        self.blocks_per_write = 1
-        self._update_read_size()
-        self.set_parameter("createnewdirectory", "true")
-        self.set_parameter("fileformat", "Traditional")
-        self.set_parameter("filename.path", str(p))
-        self.set_parameter("filename.basefilename", str(prefix))
-        self.set_parameter("runmode", "record")
-        if self.get_run_mode() != 'record':
-            raise RuntimeError(
-                f"RHX refused runmode=record for {p / prefix} (mode={self.get_run_mode()!r}) — "
-                "is the board stopped and not already recording?")
-        # RHX appends _<YYMMDD_HHMMSS> to the base filename for the folder.
-        folder = None
-        deadline = time.perf_counter() + 2.0
-        while time.perf_counter() < deadline and folder is None:
-            hits = sorted((d for d in p.glob(f"{prefix}_*") if d.is_dir()),
-                          key=lambda d: d.stat().st_mtime)
-            if hits:
-                folder = hits[-1]
-            else:
-                time.sleep(0.1)
-        return str(folder if folder is not None else p)
+        prefix = str(prefix)
+        prepared = self._prepared_recording
+        if prepared is None or prepared[0] != p or prepared[1] != prefix:
+            self.prepare_recording_session(p, prefix)
+        return self._start_prepared_recording(p, prefix)
+
+    def finalize_recording_session(self, folder, duration_s):
+        try:
+            duration = float(duration_s)
+            if duration <= 0 or not folder:
+                return
+            root = Path(folder)
+            from .file_reader import read_intan_header
+            info = None
+            rhs_path = None
+            last_size = -1
+            stable_since = None
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                files = sorted(root.glob("*.rhs"))
+                if not files:
+                    time.sleep(0.02)
+                    continue
+                rhs_path = files[0]
+                size = rhs_path.stat().st_size
+                now = time.monotonic()
+                if size == last_size and size > 0:
+                    if stable_since is None:
+                        stable_since = now
+                    elif now - stable_since >= 0.1:
+                        try:
+                            info = read_intan_header(rhs_path)
+                            break
+                        except Exception:
+                            stable_since = None
+                else:
+                    last_size = size
+                    stable_since = now
+                time.sleep(0.02)
+            if info is None or rhs_path is None:
+                append_telemetry_line(
+                    f"intanrhx | warn | trim skipped: {root.name} not finalized"
+                )
+                return
+            rate = float(info.sample_rate or self._sample_rate or 0.0)
+            if rate <= 0:
+                return
+            samples_per_block = int(info.samples_per_block or FRAMES_PER_BLOCK)
+            target_blocks = math.ceil(duration * rate / samples_per_block)
+            existing = int(info.num_blocks)
+            keep = min(existing, target_blocks)
+            if keep < existing:
+                new_size = info.header_size + keep * info.stride
+                with open(rhs_path, "r+b") as handle:
+                    handle.truncate(new_size)
+                append_telemetry_line(
+                    f"intanrhx | trim | {rhs_path.name} | blocks {existing} -> {keep}"
+                )
+        except Exception as exc:
+            append_telemetry_line(f"intanrhx | warn | trim failed: {exc}")
 
     def record_to_file(self, path, duration_sec=10):
         emg = self.record(duration_sec)
@@ -901,6 +1084,9 @@ class IntanRHXDevice(Device):
         ]
 
     def start_acquisition(self) -> None:
+        if self._prepared_recording is not None:
+            path, prefix = self._prepared_recording
+            self._start_prepared_recording(path, prefix)
         self.start_streaming()
 
     def stop_acquisition(self) -> None:

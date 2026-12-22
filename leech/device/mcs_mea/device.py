@@ -128,6 +128,7 @@ class McsMEA2100Device(Device):
     name = "MCS MEA2100"
     device_type = "mcs_mea2100"
     config_version = 2
+    buffered_acquisition = True
     storage_format = "hdf5"
     storage_globs = ("chunk_*.h5",)
     replay_source_formats = frozenset(("hdf5",))

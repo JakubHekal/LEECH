@@ -49,9 +49,11 @@ class SpikeParityTest(unittest.TestCase):
                 )
 
     def test_golden_counts_are_stable(self):
+        # Negative-only detection: even channels carry +400 pulses (not
+        # counted), odd channels carry -400 pulses (1 count per pulse).
         results = _golden_run()
         counts = [len(res.all_spike_caches[ch]) for res in results for ch in (0, 17, 127)]
-        self.assertEqual(counts, [2, 2, 1, 3, 3, 2, 4, 4, 3])
+        self.assertEqual(counts, [0, 2, 1, 0, 3, 2, 0, 4, 3])
         final_counts = results[-1].hist_states[17]['counts']
         self.assertEqual(int(final_counts.sum()), 4)
 
@@ -86,7 +88,7 @@ class SpikeParityTest(unittest.TestCase):
             results.append(res)
 
         counts = [len(res.all_spike_caches[ch]) for res in results for ch in (0, 17, 127)]
-        self.assertEqual(counts, [2, 2, 1, 3, 3, 2, 4, 4, 3])
+        self.assertEqual(counts, [0, 2, 1, 0, 3, 2, 0, 4, 3])
         self.assertEqual(state.length, 24000)
         self.assertLessEqual(state.length, state.cap)
 
@@ -108,6 +110,40 @@ class SpikeParityTest(unittest.TestCase):
         self.assertIsNotNone(res.wf_mu)
         self.assertIsNotNone(res.wf_traces)
         self.assertEqual(res.wf_traces.shape[0], 2)
+        # Averaged waveform trough sits at 0 ms (realigned after filtfilt).
+        self.assertLess(res.wf_mu.min(), 0.0)
+        self.assertAlmostEqual(float(res.wf_t_ms[int(np.argmin(res.wf_mu))]), 0.0, delta=0.11)
+
+    def test_hist_sum_matches_cache_and_rebin(self):
+        # Incremental hist must always agree with the cache and with a
+        # from-cache rebin (the live sums-inflation bug broke this).
+        from leech.device.intan_rhx._processing_tasks import _run_spike_rebin
+
+        results = _golden_run()
+        for res in results:
+            for ch in (0, 17, 127):
+                cache = res.all_spike_caches.get(ch, [])
+                hist_sum = int(res.hist_states[ch]['counts'].sum()) if ch in res.hist_states else 0
+                self.assertEqual(hist_sum, len(cache))
+                reb = _run_spike_rebin(cache, 5.0, float(res.hist_states[ch]['last_t']))
+                self.assertEqual(int(reb['data']['counts'].sum()), len(cache))
+
+    def test_negative_only_detection(self):
+        fs = 20000.0
+        n = 40000
+        t = np.arange(n, dtype=np.float64) / fs
+        x = np.arange(n, dtype=np.float64)
+        rng = np.random.default_rng(7)
+        for amp, expected in ((-150.0, 1), (150.0, 0)):
+            sig = rng.standard_normal((1, n)) * 8.0
+            sig[0] += amp * np.exp(-((x - 10000) ** 2) / (2 * 5.0 ** 2))
+            res = _run_all_channels(
+                sig, t, fs, 0, {}, {}, False, True, {}, abs_start=0, spike_bin_sec=5.0,
+            )
+            cache = res.all_spike_caches.get(0, [])
+            self.assertEqual(len(cache), expected)
+            if expected:
+                self.assertLessEqual(abs(cache[0] * fs - 10000), 10)
 
     def test_filter_state_resets_after_gap(self):
         fs = 20000.0

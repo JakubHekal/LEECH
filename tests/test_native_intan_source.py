@@ -307,5 +307,63 @@ class NativeIntanSourceTest(unittest.TestCase):
         assert np.isfinite(chunk).all()
 
 
+class FinalizeRecordingTrimTest(unittest.TestCase):
+    def test_trims_trailing_complete_blocks_and_keeps_settings(self):
+        import tempfile
+        from leech.device.intan_rhx.device import IntanRHXDevice
+        from leech.device.intan_rhx.file_reader import read_intan_header
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            channels = [("A-000", "", 0, 1)]
+            nblocks = 50
+            raw = np.full((1, 128 * nblocks), 20000, dtype=np.uint16)
+            stim = np.zeros((1, 128 * nblocks), dtype="<u2")
+            rhs = folder / "000001_Test.rhs"
+            rhs.write_bytes(
+                _rhs_header(30000.0, channels, dc_saved=False)
+                + _blocks(128, raw, stim=stim)
+            )
+            (folder / "settings.xml").write_text("keep", encoding="utf-8")
+            dev = IntanRHXDevice(autolaunch=False)
+            dev.finalize_recording_session(str(folder), 0.15)
+            info = read_intan_header(rhs)
+            self.assertEqual(info.num_blocks, 36)
+            self.assertEqual(info.num_blocks * info.samples_per_block, 4608)
+            self.assertEqual(
+                rhs.stat().st_size,
+                info.header_size + info.num_blocks * info.stride,
+            )
+            self.assertEqual((folder / "settings.xml").read_text(encoding="utf-8"), "keep")
+
+    def test_waits_for_partial_file_to_finalize_before_trimming(self):
+        import tempfile
+        import threading
+        from leech.device.intan_rhx.device import IntanRHXDevice
+        from leech.device.intan_rhx.file_reader import read_intan_header
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            channels = [("A-000", "", 0, 1)]
+            nblocks = 50
+            raw = np.full((1, 128 * nblocks), 20000, dtype=np.uint16)
+            stim = np.zeros((1, 128 * nblocks), dtype="<u2")
+            full = (
+                _rhs_header(30000.0, channels, dc_saved=False)
+                + _blocks(128, raw, stim=stim)
+            )
+            rhs = folder / "000001_Test.rhs"
+            rhs.write_bytes(full[:-100])
+            timer = threading.Timer(0.05, lambda: rhs.write_bytes(full))
+            timer.start()
+            try:
+                dev = IntanRHXDevice(autolaunch=False)
+                dev.finalize_recording_session(str(folder), 0.15)
+            finally:
+                timer.join()
+            info = read_intan_header(rhs)
+            self.assertEqual(info.num_blocks, 36)
+
+
 if __name__ == "__main__":
     unittest.main()
