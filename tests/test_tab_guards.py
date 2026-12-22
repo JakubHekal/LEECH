@@ -108,6 +108,51 @@ class TabGuardTest(unittest.TestCase):
         finally:
             host.deleteLater()
 
+    def test_host_renders_active_tab_every_tick_and_defers_hidden(self):
+        from leech.gui.tabs.base import DataTab
+        from leech.gui.tabs.host import TabHost
+
+        class DummyTab(DataTab):
+            def __init__(self, sample_rate=1.0, num_channels=1,
+                         channel_labels=None, parent=None):
+                super().__init__(parent=parent)
+                self.renders = 0
+
+            def on_data(self, chunk):
+                self._render_requested = True
+
+            def render(self):
+                self.renders += 1
+                self._render_requested = False
+
+            def shutdown(self):
+                return True
+
+        host = TabHost()
+        try:
+            host.add_tab("A", DummyTab, 1.0)
+            host.add_tab("B", DummyTab, 1.0)
+            tab_a, tab_b = host._tabs["A"], host._tabs["B"]
+            host.set_receiving_state(True)
+            host.on_data("A", np.zeros((1, 4), dtype=np.float32))
+            host._render_all()
+            self.assertEqual(tab_a.renders, 1)
+            self.assertEqual(tab_b.renders, 0)
+            # No new chunk, but active receiving tab renders on every host tick.
+            host._render_all()
+            self.assertEqual(tab_a.renders, 2)
+
+            host.tab_widget.setCurrentWidget(tab_b)
+            host.on_data("B", np.zeros((1, 4), dtype=np.float32))
+            host._render_all()
+            self.assertEqual(tab_b.renders, 1)
+            host._render_all()
+            self.assertEqual(tab_a.renders, 2)
+            self.assertEqual(tab_b.renders, 2)
+        finally:
+            host.shutdown_workers()
+            host.deleteLater()
+
     def test_mea_renders_on_every_host_tick(self):
         from leech.device.mcs_mea.tab import McsMeaTab
 

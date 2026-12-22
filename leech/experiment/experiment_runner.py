@@ -100,6 +100,7 @@ class _RunnerThread(QtCore.QThread):
         self._input_result = None
         self._device_map = {}
         self._device_key_by_instance = {}
+        self._prepared_steps = {}
         self._failed = False
 
     @staticmethod
@@ -189,30 +190,39 @@ class _RunnerThread(QtCore.QThread):
                 if len(device_steps) == 0:
                     pass
                 else:
-                    # Prepare-then-run: program stim (and any other config) while
-                    # the board is stopped. Uploading stim parameters while the
-                    # board runs wedges the Intan server's run loop (the 45 s
-                    # data stall), so it must happen before streaming starts.
+                    # Prepare-then-run: configure devices and book storage while
+                    # boards are stopped, then release all device threads at once.
+                    prepared_ok = True
                     for step in device_steps:
                         if self._abort:
                             break
-                        self._prepare_step(step)
+                        if not self._prepare_group_step(step):
+                            prepared_ok = False
                     if self._abort:
+                        self._cleanup_prepared_steps(device_steps)
+                        break
+                    if not prepared_ok:
+                        self._cleanup_prepared_steps(device_steps)
                         break
                     if len(device_steps) == 1:
                         self._execute_step(device_steps[0])
                     else:
-                        # emit step_started once for the group using the first device step
-                        first = device_steps[0]
-                        self._emit_group_start(first)
+                        gate = threading.Event()
                         threads = []
-                        for step in device_steps:
-                            t = threading.Thread(target=self._execute_step, args=(step,), kwargs={"emit_signals": False})
-                            threads.append(t)
-                            t.start()
+                        try:
+                            for step in device_steps:
+                                t = threading.Thread(
+                                    target=self._execute_step,
+                                    args=(step,),
+                                    kwargs={"emit_signals": True, "start_event": gate},
+                                )
+                                threads.append(t)
+                                t.start()
+                        finally:
+                            gate.set()
                         for t in threads:
                             t.join()
-                        self._emit_group_complete(first)
+                    self._cleanup_prepared_steps(device_steps)
 
                 while self._paused and not self._abort:
                     time.sleep(0.1)
@@ -291,7 +301,9 @@ class _RunnerThread(QtCore.QThread):
         step_idx = getattr(step, '_device_step_idx', -1)
         self.step_completed.emit(step_idx, device_name, action)
 
-    def _execute_step(self, step, emit_signals=True):
+    def _execute_step(self, step, emit_signals=True, start_event=None):
+        if start_event is not None:
+            start_event.wait()
         action = self._action_of(step)
         device_name = self._name_of(step)
         params = self._params_of(step)
@@ -309,6 +321,7 @@ class _RunnerThread(QtCore.QThread):
         append_telemetry_line(f"step_start | {step_idx} | {device_name} | {action} | duration={duration}")
 
         if device is None and not is_system:
+            self._prepared_steps.pop(id(step), None)
             self._report_error(
                 device_name or SYSTEM_DEVICE_TYPE,
                 f"Device ID {self._device_id_of_step(step)!r} not found or not connected",
@@ -321,10 +334,11 @@ class _RunnerThread(QtCore.QThread):
         try:
             operation = self._operation_for_device(device, action)
             handler = operation.handler if operation is not None else None
+            prepared = self._prepared_steps.pop(id(step), None)
             if handler is not None:
                 handler(self, step_idx, device, device_name, params, duration)
             elif action == "Stream":
-                self._run_stream(step_idx, device, device_name, params, duration)
+                self._run_stream(step_idx, device, device_name, params, duration, prepared=prepared)
             elif action in ("Configure", "configure"):
                 device.configure(**{k: v for k, v in params.items()
                                     if k not in ('duration_s', 'block_label', '_start')})
@@ -342,6 +356,7 @@ class _RunnerThread(QtCore.QThread):
                 self._report_error(device_name or SYSTEM_DEVICE_TYPE, f"Unknown action {action!r}")
 
         except Exception as e:
+            self._prepared_steps.pop(id(step), None)
             self._report_error(device_name or SYSTEM_DEVICE_TYPE, str(e))
             append_telemetry_line(f"step_error | {step_idx} | {device_name} | {action} | {e}")
             print(f"[Runner] Error in step {step_idx}: {e}")
@@ -353,26 +368,19 @@ class _RunnerThread(QtCore.QThread):
             f"{'failed' if self._failed else 'ok'}"
         )
 
-    def _run_stream(self, step_idx, device, device_name, params, duration):
+    def _prepare_stream_state(self, step_idx, device, device_name, params, duration):
         if not getattr(device, 'connected', False):
-            self._report_error(device_name, "Device not connected")
-            return
-
+            raise RuntimeError("Device not connected")
         device.configure(**{k: v for k, v in params.items() if k not in ('duration_s', 'block_label')})
-
         sr = device.sample_rate if device.sample_rate else 20000.0
         ch_labels = [c.name for c in getattr(device, 'channels', [])]
         num_ch = len(ch_labels) or 1
         self.device_configured.emit(device_name, num_ch, ch_labels, sr)
-
         dev_raw_dir = self._run_path / "raw" / self._raw_device_key(device, device_name)
         dev_raw_dir.mkdir(parents=True, exist_ok=True)
-
         label = str(params.get("block_label", "Stream") or "Stream")
         file_label = re.sub(r"[^A-Za-z0-9._-]+", "_", label).strip("._") or "Stream"
         file_prefix = f"{step_idx + 1:06d}_{file_label}"
-
-        rhs_folder = None
         sink = device.create_output_sink(
             sample_rate=sr,
             channel_names=ch_labels,
@@ -380,87 +388,170 @@ class _RunnerThread(QtCore.QThread):
             file_prefix=file_prefix,
             flush_interval_sec=CSV_FLUSH_INTERVAL_SEC,
         )
-        if sink is None:
-            # Device records natively (e.g. RHX .rhs), one folder per stage.
-            rhs_folder = device.start_recording_session(dev_raw_dir, file_prefix)
+        if sink is None and hasattr(device, "prepare_recording_session"):
+            device.prepare_recording_session(dev_raw_dir, file_prefix)
+        return {
+            "sr": sr,
+            "ch_labels": ch_labels,
+            "num_ch": num_ch,
+            "label": label,
+            "raw_dir": dev_raw_dir,
+            "file_prefix": file_prefix,
+            "sink": sink,
+        }
 
-        storage = StorageWorker(sink) if sink is not None else None
-        device.start_acquisition()
-        append_telemetry_line(
-            f"acq_start | {step_idx} | {device_name} | Stream | "
-            f"ch={num_ch} sr={sr} label={label}"
-            + (f" rhs={rhs_folder}" if rhs_folder else "")
-        )
-        first_chunk = True
-        stalled = False
-        last_data_time = time.perf_counter()
+    def _cleanup_prepared_steps(self, steps):
+        for step in steps:
+            state = self._prepared_steps.pop(id(step), None)
+            if not state:
+                continue
+            sink = state.get("sink")
+            if sink is not None:
+                try:
+                    sink.close()
+                except Exception:
+                    pass
 
-        deadline = time.perf_counter() + duration
-        while (time.perf_counter() < deadline and not self._abort
-               and getattr(device, 'connected', True) and not stalled):
-            if self._paused:
-                pause_start = time.perf_counter()
-                while self._paused and not self._abort:
-                    time.sleep(0.1)
-                deadline += time.perf_counter() - pause_start
-                last_data_time = time.perf_counter()
-            iter_t0 = time.perf_counter()
-            n_samp = 0
+    def _prepare_group_step(self, step):
+        action = self._action_of(step)
+        device_name = self._name_of(step)
+        params = self._params_of(step)
+        step_idx = getattr(step, '_device_step_idx', -1)
+        device = self._device_for_step(step)
+        if device is None:
+            self._report_error(
+                device_name or SYSTEM_DEVICE_TYPE,
+                f"Device ID {self._device_id_of_step(step)!r} not found or not connected",
+            )
+            return False
+        if action == "Stream":
             try:
-                data = device.read_data()
-            except Exception:
-                data = None
-            if data is not None:
-                arr = np.asarray(data)
-                if arr.ndim == 2 and arr.shape[1] > 0:
-                    n_samp = int(arr.shape[1])
-                    if storage is not None:
-                        marker_info = (
-                            {0: {"id": step_idx + 1, "name": label}}
-                            if first_chunk
-                            else None
-                        )
-                        if not storage.submit(arr, marker_info=marker_info):
-                            self._report_error(device_name, f"Storage writer failed: {storage.error}")
-                            stalled = True
-                        first_chunk = False
-                    self.data_received.emit(device_name, arr)
-                last_data_time = time.perf_counter()
-            # ponytail: watchdog — if the Intan TCP output stalls (buffer
-            # overflow / controller wedged) and the connection silently stops
-            # delivering, fail the step now instead of streaming zeros for the
-            # rest of the duration.
-            if time.perf_counter() - last_data_time > 5.0 and deadline - time.perf_counter() > 5.0:
-                stalled = True
-                msg = f"Data stall: no data from {device_name} for 5 s while streaming (device data output stalled)"
-                self._report_error(device_name, msg)
-                append_telemetry_line(f"acq_stall | {step_idx} | {device_name} | Stream | no data for 5s")
-                print(f"[Runner] {msg}")
-            remaining = deadline - time.perf_counter()
-            delay = stream_poll_delay(
-                device, n_samp, sr, time.perf_counter() - iter_t0
-            )
-            time.sleep(min(delay, max(0.001, remaining)))
+                state = self._prepare_stream_state(
+                    step_idx, device, device_name, params, params.get('duration_s', 2.0)
+                )
+                self._prepared_steps[id(step)] = state
+                return True
+            except Exception as e:
+                self._report_error(device_name or SYSTEM_DEVICE_TYPE, str(e))
+                append_telemetry_line(f"step_error | {step_idx} | {device_name} | {action} | prepare: {e}")
+                print(f"[Runner] Error preparing step {step_idx} ({action}): {e}")
+                return False
+        self._prepare_step(step)
+        return True
 
-        if not self._abort and not stalled and not getattr(device, "connected", True):
-            self._report_error(device_name, "Device disconnected during stream")
-        if storage is not None:
-            storage_error = storage.close()
-            if storage_error is not None and not self._abort:
-                self._report_error(device_name, f"Storage writer failed: {storage_error}")
-            append_telemetry_line(
-                f"acq_end | {step_idx} | {device_name} | Stream | "
-                f"samples_in_chunk={sink._chunk_samples_written} "
-                f"backpressure={storage.backpressure_count}"
-            )
-        else:
-            append_telemetry_line(
-                f"acq_end | {step_idx} | {device_name} | Stream | rhs={rhs_folder}"
-            )
+    def _run_stream(self, step_idx, device, device_name, params, duration, prepared=None):
+        if not getattr(device, 'connected', False):
+            self._report_error(device_name, "Device not connected")
+            return
+
+        state = prepared
+        if state is None:
+            try:
+                state = self._prepare_stream_state(step_idx, device, device_name, params, duration)
+            except Exception as e:
+                self._report_error(device_name, str(e))
+                return
+        sr = state["sr"]
+        num_ch = state["num_ch"]
+        label = state["label"]
+        dev_raw_dir = state["raw_dir"]
+        file_prefix = state["file_prefix"]
+        sink = state["sink"]
+
+        storage = None
+        rhs_folder = None
+        started_acq = False
         try:
-            device.stop_acquisition()
-        except Exception:
-            pass
+            if sink is None:
+                # Runs natively (e.g. RHX .rhs), one folder per stage.
+                rhs_folder = device.start_recording_session(dev_raw_dir, file_prefix)
+            else:
+                storage = StorageWorker(sink)
+            device.start_acquisition()
+            started_acq = True
+            append_telemetry_line(
+                f"acq_start | {step_idx} | {device_name} | Stream | "
+                f"ch={num_ch} sr={sr} label={label}"
+                + (f" rhs={rhs_folder}" if rhs_folder else "")
+            )
+            first_chunk = True
+            stalled = False
+            last_data_time = time.perf_counter()
+
+            deadline = time.perf_counter() + duration
+            while (time.perf_counter() < deadline and not self._abort
+                   and getattr(device, 'connected', True) and not stalled):
+                if self._paused:
+                    pause_start = time.perf_counter()
+                    while self._paused and not self._abort:
+                        time.sleep(0.1)
+                    deadline += time.perf_counter() - pause_start
+                    last_data_time = time.perf_counter()
+                iter_t0 = time.perf_counter()
+                n_samp = 0
+                try:
+                    data = device.read_data()
+                except Exception:
+                    data = None
+                if data is not None:
+                    arr = np.asarray(data)
+                    if arr.ndim == 2 and arr.shape[1] > 0:
+                        n_samp = int(arr.shape[1])
+                        if storage is not None:
+                            marker_info = (
+                                {0: {"id": step_idx + 1, "name": label}}
+                                if first_chunk
+                                else None
+                            )
+                            if not storage.submit(arr, marker_info=marker_info):
+                                self._report_error(device_name, f"Storage writer failed: {storage.error}")
+                                stalled = True
+                            first_chunk = False
+                        self.data_received.emit(device_name, arr)
+                    last_data_time = time.perf_counter()
+                # ponytail: watchdog — if the Intan TCP output stalls (buffer
+                # overflow / controller wedged) and the connection silently stops
+                # delivering, fail the step now instead of streaming zeros for the
+                # rest of the duration.
+                if time.perf_counter() - last_data_time > 5.0 and deadline - time.perf_counter() > 5.0:
+                    stalled = True
+                    msg = f"Data stall: no data from {device_name} for 5 s while streaming (device data output stalled)"
+                    self._report_error(device_name, msg)
+                    append_telemetry_line(f"acq_stall | {step_idx} | {device_name} | Stream | no data for 5s")
+                    print(f"[Runner] {msg}")
+                remaining = deadline - time.perf_counter()
+                delay = stream_poll_delay(
+                    device, n_samp, sr, time.perf_counter() - iter_t0
+                )
+                time.sleep(min(delay, max(0.001, remaining)))
+
+            if not self._abort and not stalled and not getattr(device, "connected", True):
+                self._report_error(device_name, "Device disconnected during stream")
+        finally:
+            if storage is not None:
+                storage_error = storage.close()
+                if storage_error is not None and not self._abort:
+                    self._report_error(device_name, f"Storage writer failed: {storage_error}")
+                if started_acq:
+                    append_telemetry_line(
+                        f"acq_end | {step_idx} | {device_name} | Stream | "
+                        f"samples_in_chunk={sink._chunk_samples_written} "
+                        f"backpressure={storage.backpressure_count}"
+                    )
+            elif started_acq:
+                append_telemetry_line(
+                    f"acq_end | {step_idx} | {device_name} | Stream | rhs={rhs_folder}"
+                )
+            if started_acq or rhs_folder:
+                try:
+                    device.stop_acquisition()
+                except Exception:
+                    pass
+            if rhs_folder and hasattr(device, "finalize_recording_session"):
+                try:
+                    device.finalize_recording_session(rhs_folder, duration)
+                except Exception as e:
+                    print(f"[Runner] Error finalizing recording: {e}")
 
     def _prepare_step(self, step):
         """Let the device configure itself while its board is stopped, before

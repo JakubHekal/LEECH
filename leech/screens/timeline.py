@@ -45,6 +45,7 @@ class ExperimentTimeline(QWidget):
         self._sel_block = None
         self._active_dev = None
         self._active_block = None
+        self._active_blocks = []
         self._drag_state = None
         self._drag_dev = None
         self._drag_block = None
@@ -243,35 +244,50 @@ class ExperimentTimeline(QWidget):
         self.update()
 
     def set_active_block(self, device_name, block_index):
+        target = None
         for i, row in enumerate(self._devices):
-            if row[2] == SYSTEM_DEVICE_TYPE:
-                continue
-            if row[0] != device_name:
+            if row[2] == SYSTEM_DEVICE_TYPE or row[0] != device_name:
                 continue
             blocks = row[1]
             if not isinstance(block_index, int) or not 0 <= block_index < len(blocks):
                 break
-            self._active_dev = i
-            self._active_block = block_index
-            block = blocks[block_index]
-            start, dur = block[1], block[2]
-            if start is not None and dur is not None:
+            target = (i, block_index)
+            break
+        if target is None:
+            self._active_dev = None
+            self._active_block = None
+            self._active_blocks = []
+            self.update()
+            return
+        i, block_index = target
+        block = self._devices[i][1][block_index]
+        start, dur = block[1], block[2]
+        same_start = bool(self._active_blocks) and self._cursor_step_start == start
+        if same_start:
+            if target not in self._active_blocks:
+                self._active_blocks.append(target)
+        else:
+            self._active_blocks = [target]
+        self._active_dev = i
+        self._active_block = block_index
+        if start is not None and dur is not None:
+            if same_start:
+                self._cursor_step_end = max(self._cursor_step_end, start + dur)
+                self._cursor_wall_dur = max(self._cursor_step_end - self._cursor_step_start, 1.0)
+            else:
                 self._cursor_step_start = start
                 self._cursor_step_end = start + dur
                 self._cursor_wall_start = time.perf_counter()
                 self._cursor_wall_dur = dur if dur > 0 else 1.0
                 self._cursor_time = start
-                if not self._cursor_timer.isActive():
-                    self._cursor_timer.start()
-            self.update()
-            return
-        self._active_dev = None
-        self._active_block = None
+            if not self._cursor_timer.isActive():
+                self._cursor_timer.start()
         self.update()
 
     def clear_active_step(self):
         self._active_dev = None
         self._active_block = None
+        self._active_blocks = []
         self._cursor_timer.stop()
         self._cursor_time = None
         self.update()
@@ -742,7 +758,7 @@ class ExperimentTimeline(QWidget):
                         painter.drawRect(bx - 1, handle_y, handle_w, handle_h)
                         painter.drawRect(bx + bw - handle_w + 1, handle_y, handle_w, handle_h)
 
-                if self._active_dev == i and self._active_block == bi:
+                if (i, bi) in self._active_blocks:
                     pen = QPen(QColor("#00FF00"), 3)
                     pen.setStyle(Qt.SolidLine)
                     painter.setBrush(Qt.NoBrush)
@@ -844,7 +860,7 @@ class ExperimentTimeline(QWidget):
                         painter.drawRect(bx - 1, handle_y, handle_w, handle_h)
                         painter.drawRect(bx + bw - handle_w + 1, handle_y, handle_w, handle_h)
 
-                if self._active_dev == i and self._active_block == bi:
+                if (i, bi) in self._active_blocks:
                     pen = QPen(QColor("#00FF00"), 3)
                     pen.setStyle(Qt.SolidLine)
                     painter.setBrush(Qt.NoBrush)

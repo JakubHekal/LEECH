@@ -115,5 +115,90 @@ class StreamPacingTest(unittest.TestCase):
         self.assertLessEqual(len(delivered), 7)
 
 
+class MiniSmuFlushTest(unittest.TestCase):
+    def test_force_current_flushes_to_duration_samples(self):
+        import time
+        from leech.device.minismu import operations as smu_ops
+
+        class _Signal:
+            def __init__(self):
+                self.items = []
+
+            def emit(self, *args):
+                self.items.append(args)
+
+        class _Sink:
+            def __init__(self):
+                self._chunk_samples_written = 0
+                self.closed = False
+
+            def append_data(self, arr, marker_info=None):
+                self._chunk_samples_written += arr.shape[1]
+
+            def close(self):
+                self.closed = True
+
+        class _Dev:
+            connected = True
+            sample_rate = 10.0
+            channels = []
+            buffered_acquisition = False
+
+            def __init__(self):
+                self.reads = 0
+                self.sink = None
+                self.writes = []
+
+            def configure(self, **kw):
+                pass
+
+            def create_output_sink(self, **kw):
+                self.sink = _Sink()
+                return self.sink
+
+            def start_acquisition(self):
+                pass
+
+            def stop_acquisition(self):
+                pass
+
+            def write_output(self, ch, value):
+                self.writes.append(value)
+
+            def read_data(self):
+                self.reads += 1
+                time.sleep(0.16)
+                return np.array([[0.001], [1e-9]], dtype=np.float32)
+
+        class _Runner:
+            _abort = False
+            _paused = False
+
+            def __init__(self, root):
+                self._run_path = Path(root)
+                self.data_received = _Signal()
+                self.errors = []
+
+            def _raw_device_key(self, device, name):
+                return "smu"
+
+            def _report_error(self, name, message):
+                self.errors.append((name, message))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = _Dev()
+            runner = _Runner(tmp)
+            with patch.object(smu_ops, "append_telemetry_line"):
+                smu_ops.force_current(
+                    runner, 0, dev, "SMU",
+                    {"current": -10.0, "channel": 1, "duration_s": 0.31},
+                    0.31,
+                )
+        self.assertEqual(runner.errors, [])
+        self.assertEqual(dev.reads, 3)
+        self.assertEqual(dev.sink._chunk_samples_written, 3)
+        self.assertTrue(dev.sink.closed)
+
+
 if __name__ == "__main__":
     unittest.main()

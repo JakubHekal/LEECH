@@ -33,28 +33,45 @@ class StartRecordingSessionTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         dev = _fake_connected_device()
-        calls = []
-        with patch.object(dev, "set_parameter", side_effect=lambda p, v: calls.append((p, v))), \
+        batches = []
+
+        def capture(cmds, delay=None, drain=True):
+            batches.append(list(cmds))
+
+        with patch.object(dev, "_send_many", side_effect=capture), \
                 patch.object(dev, "get_run_mode", return_value="record"):
             prefix = "000001_rest"
             folder = root / f"{prefix}_260101_120000"
             folder.mkdir()  # RHX-created folder already present
             out = dev.start_recording_session(root, prefix)
         self.assertEqual(out, str(folder))
-        self.assertEqual(calls, [
-            ("TCPNumberDataBlocksPerWrite", 1),
-            ("createnewdirectory", "true"),
-            ("fileformat", "Traditional"),
-            ("filename.path", str(root)),
-            ("filename.basefilename", prefix),
-            ("runmode", "record"),
+        self.assertEqual([len(b) for b in batches], [5, 1])
+        self.assertEqual(batches[0], [
+            "set TCPNumberDataBlocksPerWrite 1",
+            "set createnewdirectory true",
+            "set fileformat Traditional",
+            f"set filename.path {root}",
+            f"set filename.basefilename {prefix}",
         ])
+        self.assertEqual(batches[1], ["set runmode record"])
+
+    def test_prepare_does_not_start_recording(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        dev = _fake_connected_device()
+        batches = []
+        with patch.object(dev, "_send_many", side_effect=lambda cmds, **k: batches.append(list(cmds))):
+            dev.prepare_recording_session(root, "000001_rest")
+        self.assertEqual(len(batches), 1)
+        self.assertNotIn("set runmode record", batches[0])
+        self.assertIsNotNone(dev._prepared_recording)
 
     def test_refused_record_raises(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         dev = _fake_connected_device()
-        with patch.object(dev, "set_parameter"), \
+        with patch.object(dev, "_send_many"), \
                 patch.object(dev, "get_run_mode", return_value="stop"):
             with self.assertRaisesRegex(RuntimeError, "refused runmode=record"):
                 dev.start_recording_session(tmp.name, "000001_x")
@@ -62,13 +79,19 @@ class StartRecordingSessionTest(unittest.TestCase):
 
 class EnabledChannelSyncTest(unittest.TestCase):
     def _capture(self, dev, indices):
-        calls = []
+        batches = []
         with patch.object(dev, "clear_all_data_outputs"), \
                 patch.object(dev, "get_run_mode", return_value="stop"), \
-                patch.object(dev, "set_parameter",
-                             side_effect=lambda p, v, delay=None: calls.append((p, v))):
+                patch.object(dev, "_send_many",
+                             side_effect=lambda cmds, **k: batches.append(list(cmds))):
             dev._set_enabled_channels(indices)
-        return [(p, v) for p, v in calls if p.endswith(".enabled")]
+        enabled = []
+        for batch in batches:
+            for cmd in batch:
+                parts = cmd.split()
+                if len(parts) == 3 and parts[1].endswith(".enabled"):
+                    enabled.append((parts[1], parts[2]))
+        return enabled
 
     def test_first_sync_enables_selected_disables_rest(self):
         dev = _fake_connected_device()
@@ -83,6 +106,75 @@ class EnabledChannelSyncTest(unittest.TestCase):
         dev = _fake_connected_device()
         self._capture(dev, [0, 1])
         self.assertEqual(self._capture(dev, [0]), [("a-001.enabled", "false")])
+
+    def test_batch_sends_one_payload_and_drains_once(self):
+        dev = _fake_connected_device()
+        sent = []
+        drains = []
+
+        class _Socket:
+            def sendall(self, payload):
+                sent.append(payload)
+
+        dev.command_socket = _Socket()
+        dev.send_delay = 0.0
+        with patch.object(dev, "_drain_command_reply", side_effect=lambda: drains.append(1)):
+            dev._set_parameters_batch([("a-000.enabled", "true"), ("a-001.enabled", "false")])
+        self.assertEqual(drains, [1])
+        self.assertEqual(
+            sent,
+            [b"set a-000.enabled true;\nset a-001.enabled false;\n"],
+        )
+
+    def test_get_parameter_skips_async_error_until_return(self):
+        dev = _fake_connected_device()
+        replies = [b"Error: ignored async reply\nReturn: RunMode Stop\n"]
+
+        class _Socket:
+            def __init__(self):
+                self.sent = []
+
+            def sendall(self, payload):
+                self.sent.append(payload)
+
+            def settimeout(self, timeout):
+                pass
+
+            def recv(self, n):
+                if replies:
+                    return replies.pop(0)
+                raise TimeoutError
+
+        dev.command_socket = _Socket()
+        with patch.object(dev, "_drain_command_reply"):
+            self.assertEqual(dev.get_run_mode(), "stop")
+        self.assertEqual(dev.command_socket.sent, [b"get runmode;\n"])
+
+    def test_get_parameter_accepts_return_without_newline(self):
+        import socket
+        import time
+        dev = _fake_connected_device()
+        replies = [b"Return: RunMode Record"]
+        delivered = []
+
+        class _Socket:
+            def sendall(self, payload):
+                delivered.append(payload)
+
+            def settimeout(self, timeout):
+                pass
+
+            def recv(self, n):
+                if replies:
+                    return replies.pop(0)
+                raise socket.timeout()
+
+        dev.command_socket = _Socket()
+        t0 = time.monotonic()
+        with patch.object(dev, "_drain_command_reply"):
+            self.assertEqual(dev.get_run_mode(), "record")
+        self.assertLess(time.monotonic() - t0, 0.2)
+        self.assertEqual(delivered, [b"get runmode;\n"])
 
 
 class TemplateRenderTest(unittest.TestCase):

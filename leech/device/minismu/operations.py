@@ -67,6 +67,7 @@ def force_current(runner, step_idx, device, device_name, params, duration):
     device.write_output(ch, current_nA / 1e9)
 
     deadline = time.perf_counter() + duration
+    samples_written = 0
     while time.perf_counter() < deadline and not runner._abort:
         if runner._paused:
             pause_start = time.perf_counter()
@@ -89,6 +90,7 @@ def force_current(runner, step_idx, device, device_name, params, duration):
                 if not storage.submit(arr, marker_info=marker_info):
                     runner._report_error(device_name, f"Storage writer failed: {storage.error}")
                     break
+                samples_written += n_samp
                 runner.data_received.emit(device_name, arr)
                 first_chunk = False
         remaining = deadline - time.perf_counter()
@@ -96,6 +98,29 @@ def force_current(runner, step_idx, device, device_name, params, duration):
             device, n_samp, sr, time.perf_counter() - iter_t0
         )
         time.sleep(min(delay, max(0.001, remaining)))
+
+    target_samples = max(1, int(round(float(duration) * float(sr))))
+    flush_deadline = time.perf_counter() + max(1.0, 2.0 / max(float(sr), 1.0))
+    while (samples_written < target_samples and not runner._abort
+           and time.perf_counter() < flush_deadline):
+        try:
+            data = device.read_data()
+        except Exception:
+            data = None
+        if data is not None:
+            arr = np.asarray(data)
+            if arr.ndim == 2 and arr.shape[1] > 0:
+                marker_info = (
+                    {0: {"id": step_idx + 1, "name": label}} if first_chunk else None
+                )
+                if not storage.submit(arr, marker_info=marker_info):
+                    runner._report_error(device_name, f"Storage writer failed: {storage.error}")
+                    break
+                samples_written += int(arr.shape[1])
+                runner.data_received.emit(device_name, arr)
+                first_chunk = False
+        if samples_written < target_samples:
+            time.sleep(1.0 / max(float(sr), 1.0))
 
     storage_error = storage.close()
     if storage_error is not None and not runner._abort:

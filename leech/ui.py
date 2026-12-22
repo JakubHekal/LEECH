@@ -86,6 +86,7 @@ class MainWindow(QMainWindow):
         self._run_device_instance_map = {}
         self._experiment_runner = None
         self._replay_session = None
+        self._exp_completed_steps = set()
         self.main_stage = MainStage()
         root_layout.addWidget(self.main_stage, 1)
 
@@ -816,6 +817,7 @@ class MainWindow(QMainWindow):
             )
         self.main_stage.tab_host.set_receiving_state(True)
 
+        self._exp_completed_steps = set()
         self._experiment_runner = ExperimentRunner(
             devices=timeline_devs,
             sequence=sequence,
@@ -870,12 +872,14 @@ class MainWindow(QMainWindow):
         self.main_stage.timeline.set_active_block(device_name, block_index)
 
     def _on_exp_step_completed(self, step_index, device_name, action):
+        self._exp_completed_steps.add(step_index)
         if hasattr(self, 'progress'):
-            self.progress.setValue(step_index + 1)
+            self.progress.setValue(len(self._exp_completed_steps))
 
     def _on_exp_finished(self, success, message):
         self._exp_run_action.setEnabled(True)
         self.progress.setValue(0)
+        self._exp_completed_steps.clear()
         self.main_stage.timeline.set_running(False)
         self.main_stage.timeline.clear_active_step()
         self.main_stage.tab_host.set_receiving_state(False)

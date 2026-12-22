@@ -59,6 +59,19 @@ class TimelineSmokeTest(unittest.TestCase):
         timeline.set_active_block("Dev", 5)
         self.assertIsNone(timeline._active_block)
 
+    def test_concurrent_blocks_stay_active_until_next_start(self):
+        timeline = ExperimentTimeline()
+        timeline.add_device("A", "unknown")
+        timeline.add_device("B", "unknown")
+        timeline.add_block(0, "Stream", start=0, duration=10)
+        timeline.add_block(1, "Stream", start=0, duration=10)
+        timeline.add_block(0, "Stream", start=10, duration=10)
+        timeline.set_active_block("A", 0)
+        timeline.set_active_block("B", 0)
+        self.assertEqual(sorted(timeline._active_blocks), [(0, 0), (1, 0)])
+        timeline.set_active_block("A", 1)
+        self.assertEqual(timeline._active_blocks, [(0, 1)])
+
     def test_build_sequence_keeps_block_index_for_duplicate_labels(self):
         timeline = ExperimentTimeline()
         timeline.add_device("Dev", "unknown")
