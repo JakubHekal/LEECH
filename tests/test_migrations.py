@@ -156,7 +156,7 @@ class MigrationTest(unittest.TestCase):
             ],
         }
         migrated, _ = migrate_run_data(data)
-        self.assertEqual(migrated["schema_version"], 3)
+        self.assertEqual(migrated["schema_version"], RUN_SCHEMA_VERSION)
         self.assertNotEqual(
             migrated["devices"][0]["device_id"],
             migrated["devices"][1]["device_id"],
@@ -244,8 +244,39 @@ class MigrationTest(unittest.TestCase):
             "devices": [],
             "sequence": [],
         })
-        self.assertEqual(migrated["schema_version"], 3)
+        self.assertEqual(migrated["schema_version"], RUN_SCHEMA_VERSION)
         self.assertEqual(migrated["storage"], {"format": "csv", "data_dir": "raw"})
+
+    def test_run_v3_to_v4_renames_block_times_in_seconds(self):
+        data = {
+            "schema_version": 3,
+            "devices": [{
+                "device_id": "00000000-0000-0000-0000-000000000001",
+                "name": "Intan",
+                "device_type": "rhx",
+                "config": {},
+                "config_version": 1,
+                "blocks": [{
+                    "label": "Post",
+                    "operation_id": "Stream",
+                    "start_min": 3000.0,
+                    "duration_min": 1200.0,
+                }],
+            }],
+            "sequence": [],
+        }
+        migrated, report = migrate_run_data(data)
+        block = migrated["devices"][0]["blocks"][0]
+        self.assertEqual(migrated["schema_version"], 4)
+        self.assertEqual(block["start_s"], 3000.0)
+        self.assertEqual(block["duration_s"], 1200.0)
+        self.assertNotIn("start_min", block)
+        self.assertNotIn("duration_min", block)
+        self.assertTrue(report.changed)
+
+        migrated_again, report_again = migrate_run_data(migrated)
+        self.assertEqual(migrated_again, migrated)
+        self.assertFalse(report_again.changed)
 
     def test_every_declared_schema_version_has_a_migration_step(self):
         for version in range(CONFIG_SCHEMA_VERSION):

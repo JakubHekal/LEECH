@@ -45,6 +45,7 @@ class TabHost(QtWidgets.QWidget):
         pg.setConfigOption('antialias', True)
 
         self.render_timer = QtCore.QTimer(self)
+        self.render_timer.setTimerType(QtCore.Qt.PreciseTimer)
         self.render_timer.setInterval(1000 // PLOT_UPDATE_FREQ_HZ)
         self.render_timer.timeout.connect(self._render_all)
         self.render_timer.start()

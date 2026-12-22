@@ -11,6 +11,7 @@ CSV_FILE_BUFFER_BYTES = 1024 * 1024
 CSV_FLUSH_INTERVAL_SEC = 1.0
 from leech.workers.storage_worker import StorageWorker
 from leech.telemetry_logger import append_telemetry_line
+from leech.experiment.pacing import stream_poll_delay
 from leech.experiment.migrations import SYSTEM_DEVICE_ID, SYSTEM_DEVICE_TYPE
 _SYSTEM_ACTIONS = frozenset(("wait_input", "log_event", "pause", "start_recording", "stop_recording"))
 
@@ -23,7 +24,7 @@ def sanitize_raw_key(key):
 
 
 class ExperimentRunner(QtCore.QObject):
-    step_started = QtCore.pyqtSignal(int, str, str, float, str)  # step_index, device_name, action, duration, block_label
+    step_started = QtCore.pyqtSignal(int, str, str, float, str, int)  # step_index, device_name, action, duration, block_label, block_index
     step_completed = QtCore.pyqtSignal(int, str, str)
     experiment_finished = QtCore.pyqtSignal(bool, str)  # success, message
     error_occurred = QtCore.pyqtSignal(str, str)  # device_name, error_message
@@ -81,7 +82,7 @@ class ExperimentRunner(QtCore.QObject):
 
 
 class _RunnerThread(QtCore.QThread):
-    step_started = QtCore.pyqtSignal(int, str, str, float, str)
+    step_started = QtCore.pyqtSignal(int, str, str, float, str, int)
     step_completed = QtCore.pyqtSignal(int, str, str)
     experiment_finished = QtCore.pyqtSignal(bool, str)
     error_occurred = QtCore.pyqtSignal(str, str)
@@ -280,7 +281,8 @@ class _RunnerThread(QtCore.QThread):
         step_idx = getattr(step, '_device_step_idx', -1)
         duration = params.get('duration_s', 2.0)
         block_label = params.get('block_label', '')
-        self.step_started.emit(step_idx, device_name, action, duration, block_label)
+        block_index = getattr(step, '_block_index', -1)
+        self.step_started.emit(step_idx, device_name, action, duration, block_label, block_index)
         print(f"[Runner] Group start: {device_name} -> {action} ({duration}s) label={block_label}")
 
     def _emit_group_complete(self, step):
@@ -301,7 +303,8 @@ class _RunnerThread(QtCore.QThread):
 
         if emit_signals and not is_system:
             block_label = params.get('block_label', '')
-            self.step_started.emit(step_idx, device_name, action, duration, block_label)
+            block_index = getattr(step, '_block_index', -1)
+            self.step_started.emit(step_idx, device_name, action, duration, block_label, block_index)
         print(f"[Runner] Step {step_idx + 1 if not is_system else '?'}: {device_name} -> {action} ({duration}s)")
         append_telemetry_line(f"step_start | {step_idx} | {device_name} | {action} | duration={duration}")
 
@@ -434,14 +437,10 @@ class _RunnerThread(QtCore.QThread):
                 append_telemetry_line(f"acq_stall | {step_idx} | {device_name} | Stream | no data for 5s")
                 print(f"[Runner] {msg}")
             remaining = deadline - time.perf_counter()
-            if n_samp > 0 and sr > 0:
-                # Pace polling to the device rate: tabs/storage timestamp by
-                # sample count / sr, so unpaced 1-sample polls dilate time.
-                pace = n_samp / float(sr) - (time.perf_counter() - iter_t0)
-                delay = min(max(pace, 0.001), max(0.001, remaining))
-            else:
-                delay = min(0.01, max(0, remaining)) if remaining > 0 else 0.001
-            time.sleep(delay)
+            delay = stream_poll_delay(
+                device, n_samp, sr, time.perf_counter() - iter_t0
+            )
+            time.sleep(min(delay, max(0.001, remaining)))
 
         if not self._abort and not stalled and not getattr(device, "connected", True):
             self._report_error(device_name, "Device disconnected during stream")

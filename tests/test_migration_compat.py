@@ -47,8 +47,8 @@ def _old_run(schema_version, storage=None, devices=None):
 
 
 class MigrationCompatTest(unittest.TestCase):
-    def test_schema_versions_stay_3(self):
-        self.assertEqual(RUN_SCHEMA_VERSION, 3)
+    def test_schema_versions_are_current(self):
+        self.assertEqual(RUN_SCHEMA_VERSION, 4)
         self.assertEqual(CONFIG_SCHEMA_VERSION, 3)
 
     def test_old_config_csv_intan_loads_and_device_coerces(self):
@@ -71,7 +71,7 @@ class MigrationCompatTest(unittest.TestCase):
                 self.assertEqual(len(warnings), 1)
 
     def test_old_run_with_native_rhd_resolves_rhs(self):
-        for version in (2, 3):
+        for version in (2, 3, 4):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "raw" / "Intan_1").mkdir(parents=True)
@@ -115,7 +115,7 @@ class MigrationCompatTest(unittest.TestCase):
         self.assertEqual(version, 2)
         self.assertTrue(changed)
 
-    def test_init_run_writes_schema_3_and_storage(self):
+    def test_init_run_writes_current_schema_and_storage(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_path = Path(tmp) / "run"
             ExperimentManager.init_run(
@@ -130,7 +130,7 @@ class MigrationCompatTest(unittest.TestCase):
                 [],
             )
             loaded = ExperimentManager.load_run(run_path)
-            self.assertEqual(loaded["schema_version"], 3)
+            self.assertEqual(loaded["schema_version"], 4)
             self.assertEqual(loaded["storage"], {"format": "rhs", "data_dir": "raw"})
             self.assertEqual(
                 loaded["devices"][0]["storage"],

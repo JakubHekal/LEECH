@@ -21,7 +21,6 @@ from .processing import StreamingSpikeDetector
 DISPLAY_WINDOW_SEC = 10.0
 SPIKE_WINDOW_SEC = 60.0
 SPIKE_BIN_SEC = 5.0
-RENDER_HZ = 30.0
 MAX_TRACE_POINTS = 2500
 
 
@@ -54,7 +53,6 @@ class McsMeaTab(DataTab):
         self._session_id = 0
         self._xs = np.empty(0, dtype=np.float32)
         self._ys = np.empty(0, dtype=np.float32)
-        self._last_render = 0.0
         self._dropped_chunks = 0
         self._build_ui()
         self._proc_worker = BackgroundWorker(self)
@@ -199,10 +197,6 @@ class McsMeaTab(DataTab):
 
     # ── Rendering ──────────────────────────────────────────────────────
     def render(self) -> None:
-        now = time.perf_counter()
-        if now - self._last_render < (1.0 / RENDER_HZ):
-            return
-        self._last_render = now
         t0 = time.perf_counter()
 
         if self._trace:

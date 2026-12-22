@@ -11,11 +11,11 @@ from leech.gui.ring_buffer import RingBuffer, MinMaxModel
 from leech.gui.widgets import MarkerDialog
 from leech.gui.plot_helpers import (
     DISPLAY_WINDOW_SEC, DISPLAY_BUFFER_SEC,
-    MAX_DISPLAY_POINTS, RAW_RENDER_HZ,
+    MAX_DISPLAY_POINTS,
     MIN_ZOOM_SEC, MAX_ZOOM_SEC,
 )
 from .plot_constants import (
-    DEFAULT_SAMPLING_RATE, PSD_RENDER_HZ, SPIKE_RENDER_HZ,
+    DEFAULT_SAMPLING_RATE,
     WAVEFORM_YLIM_ABS_UV, SPIKE_SCROLL_WINDOW_MIN,
 )
 from leech.device.background_worker import BackgroundWorker
@@ -389,6 +389,8 @@ class IntanDeviceTab(DataTab):
                 self._psd_pending = True
             if getattr(result, 'has_spike_update', False) and getattr(result, 'hist_minute_idx', None) is not None:
                 self._spike_pending = True
+            if self._psd_pending or self._spike_pending:
+                self.request_render()
 
     def _on_expensive_task_result(self, result):
         if isinstance(result, BaseException) or not isinstance(result, dict):
@@ -417,6 +419,7 @@ class IntanDeviceTab(DataTab):
                     'last_t': data.get('last_time_s', self._hist_last_time_s),
                 }
                 self._spike_pending = True
+                self.request_render()
 
     def _schedule_spike_rebin_task(self):
         if not hasattr(self, '_exp_worker') or self._exp_worker is None:
@@ -528,57 +531,56 @@ class IntanDeviceTab(DataTab):
         did_work = False
         spike_did_work = False
 
-        if (now - self._last_raw_render_t) >= 1.0 / RAW_RENDER_HZ:
-            did_work = True
-            self._tel_raw_renders += 1
-            ch = self._current_channel_idx
-            earliest, latest = self._ring.raw_time_bounds()
-            if self._follow_axes['raw']:
+        did_work = True
+        self._tel_raw_renders += 1
+        ch = self._current_channel_idx
+        earliest, latest = self._ring.raw_time_bounds()
+        if self._follow_axes['raw']:
+            x_end = latest
+            x_start = max(0.0, x_end - DISPLAY_WINDOW_SEC)
+        else:
+            vr = self.canvas.raw_plot.vb.viewRange()[0]
+            x_start = float(vr[0]) if len(vr) >= 2 else 0.0
+            x_end = float(vr[1]) if len(vr) >= 2 else latest
+            if latest > 0.0 and x_end <= 0.0:
                 x_end = latest
-                x_start = max(0.0, x_end - DISPLAY_WINDOW_SEC)
-            else:
-                vr = self.canvas.raw_plot.vb.viewRange()[0]
-                x_start = float(vr[0]) if len(vr) >= 2 else 0.0
-                x_end = float(vr[1]) if len(vr) >= 2 else latest
-                if latest > 0.0 and x_end <= 0.0:
-                    x_end = latest
-                span = min(MAX_ZOOM_SEC, max(MIN_ZOOM_SEC, x_end - x_start))
-                x_start = max(earliest, min(x_start, latest - span))
-                x_end = x_start + span
+            span = min(MAX_ZOOM_SEC, max(MIN_ZOOM_SEC, x_end - x_start))
+            x_start = max(earliest, min(x_start, latest - span))
+            x_end = x_start + span
+        self._suspend_follow_detection = True
+        try:
+            self.canvas.raw_plot.setLimits(
+                xMin=max(0.0, earliest),
+                xMax=max(0.1, latest + 0.1),
+                minXRange=MIN_ZOOM_SEC,
+                maxXRange=MAX_ZOOM_SEC,
+            )
+        finally:
+            self._suspend_follow_detection = False
+        x_env, y_env = self._model.read(x_start, x_end, MAX_DISPLAY_POINTS, ch)
+        if x_env.size:
+            self.canvas.raw_curve.setData(x_env.copy(), y_env.copy(), antialias=False)
+        else:
+            self.canvas.raw_curve.setData([], [])
+        if self._follow_axes['raw']:
             self._suspend_follow_detection = True
             try:
-                self.canvas.raw_plot.setLimits(
-                    xMin=max(0.0, earliest),
-                    xMax=max(0.1, latest + 0.1),
-                    minXRange=MIN_ZOOM_SEC,
-                    maxXRange=MAX_ZOOM_SEC,
-                )
+                self.canvas.raw_plot.setXRange(x_start, x_end, padding=0)
             finally:
                 self._suspend_follow_detection = False
-            x_env, y_env = self._model.read(x_start, x_end, MAX_DISPLAY_POINTS, ch)
-            if x_env.size:
-                self.canvas.raw_curve.setData(x_env.copy(), y_env.copy(), antialias=False)
-            else:
-                self.canvas.raw_curve.setData([], [])
-            if self._follow_axes['raw']:
-                self._suspend_follow_detection = True
-                try:
-                    self.canvas.raw_plot.setXRange(x_start, x_end, padding=0)
-                finally:
-                    self._suspend_follow_detection = False
-                _fin = y_env[np.isfinite(y_env)] if y_env.size else y_env
-                peak = max(abs(float(_fin.min())), abs(float(_fin.max()))) if _fin.size else 0.0
-                y_lim = max(0.2, peak * 1.2)
-                self._suspend_follow_detection = True
-                try:
-                    self.canvas.raw_plot.setYRange(-y_lim, y_lim, padding=0)
-                finally:
-                    self._suspend_follow_detection = False
-            self._sync_marker_lines(max(0.0, min(x_start, x_end)), max(0.0, max(x_start, x_end)))
-            self._last_raw_render_t = now
+            _fin = y_env[np.isfinite(y_env)] if y_env.size else y_env
+            peak = max(abs(float(_fin.min())), abs(float(_fin.max()))) if _fin.size else 0.0
+            y_lim = max(0.2, peak * 1.2)
+            self._suspend_follow_detection = True
+            try:
+                self.canvas.raw_plot.setYRange(-y_lim, y_lim, padding=0)
+            finally:
+                self._suspend_follow_detection = False
+        self._sync_marker_lines(max(0.0, min(x_start, x_end)), max(0.0, max(x_start, x_end)))
+        self._last_raw_render_t = now
 
         r = self._channel_results.get(self._current_channel_idx)
-        if r is not None and self._psd_pending and (now - self._last_psd_render_t) >= 1.0 / PSD_RENDER_HZ:
+        if r is not None and self._psd_pending:
             did_work = True
             if r.psd_f is not None and r.psd_db is not None:
                 self.canvas.psd_curve.setData(r.psd_f, r.psd_db)
@@ -595,7 +597,7 @@ class IntanDeviceTab(DataTab):
             self._psd_pending = False
             self._last_psd_render_t = now
 
-        if r is not None and self._spike_pending and (now - self._last_spike_render_t) >= 1.0 / SPIKE_RENDER_HZ:
+        if r is not None and self._spike_pending:
             did_work = True
             spike_did_work = True
             hist_state = self._hist_states.get(self._current_channel_idx)

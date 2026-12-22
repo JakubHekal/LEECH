@@ -35,6 +35,7 @@ class IntanRHXDevice(Device):
     name = "Intan RHX"
     device_type = "rhx"
     config_version = 2
+    buffered_acquisition = True
     storage_format = "rhs"
     storage_globs = ("*.rhd", "*.rhs")
     replay_source_formats = frozenset(("rhs", "rhd", "native", "intan"))

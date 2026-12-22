@@ -7,6 +7,7 @@ import numpy as np
 
 from leech.telemetry_logger import append_telemetry_line
 from leech.workers.storage_worker import StorageWorker
+from leech.experiment.pacing import stream_poll_delay
 
 
 def configure(runner, step_idx, device, device_name, params, duration):
@@ -91,12 +92,10 @@ def force_current(runner, step_idx, device, device_name, params, duration):
                 runner.data_received.emit(device_name, arr)
                 first_chunk = False
         remaining = deadline - time.perf_counter()
-        if n_samp > 0 and sr > 0:
-            pace = n_samp / float(sr) - (time.perf_counter() - iter_t0)
-            delay = min(max(pace, 0.001), max(0.001, remaining))
-        else:
-            delay = min(0.01, max(0, remaining)) if remaining > 0 else 0.01
-        time.sleep(delay)
+        delay = stream_poll_delay(
+            device, n_samp, sr, time.perf_counter() - iter_t0
+        )
+        time.sleep(min(delay, max(0.001, remaining)))
 
     storage_error = storage.close()
     if storage_error is not None and not runner._abort:

@@ -10,6 +10,7 @@ from ..base import Device, ChannelInfo
 class SimulatedRecordingDevice(Device):
     name = "Simulated Recorder"
     device_type = "simulated_recorder"
+    buffered_acquisition = True
 
     def __init__(self, sample_rate=20000, num_channels=1, amplitude=500.0,
                  frequency=10.0, noise_level=10.0):
@@ -221,6 +222,7 @@ class SimulatedActorDevice(Device):
 class SimulatedCombinedDevice(Device):
     name = "Simulated Combined"
     device_type = "simulated_combined"
+    buffered_acquisition = True
 
     def __init__(self, sample_rate=10000, num_inputs=2, num_outputs=2):
         self._recorder = SimulatedRecordingDevice(

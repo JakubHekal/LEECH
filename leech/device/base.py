@@ -47,6 +47,9 @@ class ChannelInfo:
 class Device(ABC):
     config_version = 1
     operation_aliases = {}
+    # True when acquisition runs independently (hardware or background
+    # thread) and read_data() drains all samples since the previous call.
+    buffered_acquisition = False
     # On-disk storage this device writes and replay readers it can drive.
     storage_format = "csv"
     storage_globs = ("chunk_*.csv",)

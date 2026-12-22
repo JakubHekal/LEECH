@@ -694,7 +694,7 @@ class MainWindow(QMainWindow):
                     ))
                     step_id += 1
                 continue
-            for block in dev[1]:
+            for block_index, block in enumerate(dev[1]):
 
                 op_name = block[4] if len(block) >= 5 else block[0]
                 params = block[5] if len(block) >= 6 else {}
@@ -702,14 +702,16 @@ class MainWindow(QMainWindow):
                 p["block_label"] = block[0]
                 p.setdefault("duration_s", block[2])
                 p["_start"] = block[1]
-                sequence.append(SequenceStep(
+                step = SequenceStep(
                     step_id=step_id,
                     action=op_name,
                     operation_id=op_name,
                     parameters=p,
                     device_name=dev[0],
                     device_id=getattr(dev, "device_id", ""),
-                ))
+                )
+                step._block_index = block_index
+                sequence.append(step)
                 step_id += 1
         sequence.sort(key=lambda s: (s.parameters["_start"], s.parameters["duration_s"]))
         for i, s in enumerate(sequence):
@@ -765,8 +767,8 @@ class MainWindow(QMainWindow):
                         "label": block[0],
                         "action": block[4] if len(block) >= 5 else block[0],
                         "operation_id": block[4] if len(block) >= 5 else block[0],
-                        "start_min": round(block[1], 1),
-                        "duration_min": round(block[2], 1),
+                        "start_s": round(block[1], 1),
+                        "duration_s": round(block[2], 1),
                     }
                     for block in device[1]
                 ],
@@ -855,7 +857,7 @@ class MainWindow(QMainWindow):
         self._exp_run_action.setEnabled(False)
         self.statusBar().showMessage(f"Running: {exp_name}")
 
-    def _on_exp_step_started(self, step_index, device_name, action, duration, block_label):
+    def _on_exp_step_started(self, step_index, device_name, action, duration, block_label, block_index):
         self.statusBar().showMessage(
             f"Step {step_index + 1}: {device_name} \u2192 {action} ({duration:.1f}s)"
         )
@@ -865,7 +867,7 @@ class MainWindow(QMainWindow):
                                              "start_recording", "stop_recording"))
             self.progress.setMaximum(total)
             self.progress.setValue(step_index)
-        self.main_stage.timeline.set_active_block(device_name, block_label)
+        self.main_stage.timeline.set_active_block(device_name, block_index)
 
     def _on_exp_step_completed(self, step_index, device_name, action):
         if hasattr(self, 'progress'):

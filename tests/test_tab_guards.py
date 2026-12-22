@@ -66,6 +66,60 @@ class TabGuardTest(unittest.TestCase):
             tab.shutdown()
             tab.deleteLater()
 
+    def test_intan_raw_renders_on_every_host_tick(self):
+        import time
+        from types import SimpleNamespace
+        from leech.device.intan_rhx.tab import IntanDeviceTab
+
+        tab = IntanDeviceTab(sample_rate=20000.0, num_channels=1)
+        try:
+            tab._proc_worker.schedule = lambda *a, **k: None
+            rng = np.random.default_rng(5)
+            tab.on_data(_chunk(rng, 400))
+            self.assertTrue(tab._render_requested)
+            tab._render_requested = False
+
+            tab._last_raw_render_t = time.perf_counter()
+            tab.render()
+            tab._last_raw_render_t = time.perf_counter()
+            tab.render()
+            self.assertEqual(tab._tel_raw_renders, 2)
+
+            tab._render_requested = False
+            tab._on_processing_result(SimpleNamespace(
+                session_id=tab._session_id,
+                selected_ch=0,
+                has_psd_update=True,
+                psd_f=np.array([1.0]),
+            ))
+            self.assertTrue(tab._psd_pending)
+            self.assertTrue(tab._render_requested)
+        finally:
+            tab.shutdown()
+            tab.deleteLater()
+
+    def test_host_timer_uses_precise_timer(self):
+        from PyQt5 import QtCore
+        from leech.gui.tabs.host import TabHost
+
+        host = TabHost()
+        try:
+            self.assertEqual(host.render_timer.timerType(), QtCore.Qt.PreciseTimer)
+        finally:
+            host.deleteLater()
+
+    def test_mea_renders_on_every_host_tick(self):
+        from leech.device.mcs_mea.tab import McsMeaTab
+
+        tab = McsMeaTab(sample_rate=20000.0, num_channels=2)
+        try:
+            tab.render()
+            tab.render()
+            self.assertEqual(tab._tel_render_calls, 2)
+        finally:
+            tab.shutdown()
+            tab.deleteLater()
+
     def test_smu_plot_shows_raw_values_no_garbage(self):
         from leech.device.minismu.tab import SmuDeviceTab, _si_scale
 
